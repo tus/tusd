@@ -30,7 +30,7 @@ func TestS3StoreAsServerDataStore(t *testing.T) {
 
 	upload := &s3Upload{
 		store:       &store,
-		info:        &handler.FileInfo{},
+		info:        handler.FileInfo{},
 		objectId:    "uploadId",
 		multipartId: "multipartId",
 	}
