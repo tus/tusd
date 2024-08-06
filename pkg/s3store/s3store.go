@@ -325,8 +325,17 @@ func (store S3Store) NewUpload(ctx context.Context, info handler.FileInfo) (hand
 		info.ID = uid.Uid()
 	}
 	uploadId := info.ID
-	// TODO: Allow customization using info.Storage["Key"]
-	objectKey := store.keyWithPrefix(info.ID)
+
+	// objectKey is the key under which the final object is stored. By default,
+	// it matches the upload ID but might also be customized by the pre-create hook.
+	// It must also include the optional object prefix.
+	var objectKey string
+	if info.Storage != nil && info.Storage["Key"] != "" {
+		objectKey = info.Storage["Key"]
+	} else {
+		objectKey = info.ID
+	}
+	objectKey = store.keyWithPrefix(objectKey)
 
 	// If a pre-create hook derives the ID from client input, the ID must not
 	// let this upload's objects overlap with those of another upload.
