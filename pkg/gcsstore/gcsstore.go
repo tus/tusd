@@ -14,8 +14,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,10 @@ import (
 	"github.com/tus/tusd/v2/internal/uid"
 	"github.com/tus/tusd/v2/pkg/handler"
 )
+
+// errInvalidUploadID is returned by NewUpload for IDs whose objects could collide
+// with another upload's objects.
+var errInvalidUploadID = handler.NewError("ERR_INVALID_UPLOAD_ID", "upload ID must not end in .info or in an underscore followed by digits", http.StatusInternalServerError)
 
 // See the handler.DataStore interface for documentation about the different
 // methods.
@@ -61,6 +67,12 @@ func (store GCSStore) NewUpload(ctx context.Context, info handler.FileInfo) (han
 		info.ID = uid.Uid()
 	}
 
+	// If a pre-create hook derives the ID from client input, the ID must not
+	// let this upload's objects overlap with those of another upload.
+	if err := validateUploadID(info.ID); err != nil {
+		return nil, err
+	}
+
 	info.Storage = map[string]string{
 		"Type":   "gcsstore",
 		"Bucket": store.Bucket,
@@ -81,6 +93,22 @@ type gcsUpload struct {
 }
 
 func (store GCSStore) GetUpload(ctx context.Context, id string) (handler.Upload, error) {
+	// Check that the upload exists, as required by the DataStore interface.
+	// Without this check, operations on non-existent IDs would act on any GCS
+	// objects that happen to share the ID as a prefix.
+	// TODO: This costs an extra GCS request per lookup, since GetInfo reads the
+	// .info object again. Read the info here and cache it in gcsUpload instead.
+	_, err := store.Service.GetObjectSize(ctx, GCSObjectParams{
+		Bucket: store.Bucket,
+		ID:     store.keyWithPrefix(id) + ".info",
+	})
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return nil, handler.ErrNotFound
+		}
+		return nil, fmt.Errorf("gcsstore: failed to check info object: %w", err)
+	}
+
 	return &gcsUpload{id, &store}, nil
 }
 
@@ -147,7 +175,7 @@ func (upload gcsUpload) GetInfo(ctx context.Context) (handler.FileInfo, error) {
 
 	r, err := store.Service.ReadObject(ctx, params)
 	if err != nil {
-		if err == storage.ErrObjectNotExist {
+		if errors.Is(err, storage.ErrObjectNotExist) {
 			return info, handler.ErrNotFound
 		}
 		return info, err
@@ -163,16 +191,34 @@ func (upload gcsUpload) GetInfo(ctx context.Context) (handler.FileInfo, error) {
 		return info, err
 	}
 
-	prefix := store.keyWithPrefix(id)
+	// Once the upload is finished, its chunks are composed into a single
+	// object (<key>), whose size is the offset.
+	key := store.keyWithPrefix(id)
+	size, err := store.Service.GetObjectSize(ctx, GCSObjectParams{
+		Bucket: store.Bucket,
+		ID:     key,
+	})
+	if err == nil {
+		info.Offset = size
+		return info, nil
+	}
+	if !errors.Is(err, storage.ErrObjectNotExist) {
+		return info, err
+	}
+
+	// Otherwise, the offset is the sum of the chunks (<key>_<n>). Filtering by
+	// <key> alone would also match objects of other uploads whose IDs start
+	// with this ID.
 	filterParams := GCSFilterParams{
 		Bucket: store.Bucket,
-		Prefix: prefix,
+		Prefix: key + "_",
 	}
 
 	names, err := store.Service.FilterObjects(ctx, filterParams)
 	if err != nil {
 		return info, err
 	}
+	names = chunkObjects(key, names)
 
 	var offset int64 = 0
 	var firstError error = nil
@@ -225,10 +271,6 @@ func (upload gcsUpload) GetInfo(ctx context.Context) (handler.FileInfo, error) {
 	}
 
 	info.Offset = offset
-	err = store.writeInfo(ctx, store.keyWithPrefix(id), info)
-	if err != nil {
-		return info, err
-	}
 
 	return info, nil
 }
@@ -269,6 +311,8 @@ func (upload gcsUpload) FinishUpload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	names = chunkObjects(store.keyWithPrefix(id), names)
 
 	if len(names) == 0 {
 		return fmt.Errorf("no GCS objects found with FilterObjects %+v", filterParams)
@@ -311,15 +355,33 @@ func (upload gcsUpload) FinishUpload(ctx context.Context) error {
 func (upload gcsUpload) Terminate(ctx context.Context) error {
 	id := upload.id
 	store := upload.store
-
-	filterParams := GCSFilterParams{
+	key := store.keyWithPrefix(id)
+	infoParams := GCSObjectParams{
 		Bucket: store.Bucket,
-		Prefix: store.keyWithPrefix(id),
+		ID:     key + ".info",
 	}
 
-	err := store.Service.DeleteObjectsWithFilter(ctx, filterParams)
-	if err != nil {
-		return err
+	// Only delete objects belonging to this upload: its chunks (<key>_<n>) and,
+	// if the upload was finished, the composed object (<key>). Filtering by
+	// <key> alone would also match other uploads whose IDs start with this ID.
+	filterParams := GCSFilterParams{
+		Bucket: store.Bucket,
+		Prefix: key + "_",
+	}
+
+	if err := store.Service.DeleteObjectsWithFilter(ctx, filterParams); err != nil {
+		return fmt.Errorf("gcsstore: failed to delete chunk objects: %w", err)
+	}
+
+	if err := store.Service.DeleteObject(ctx, GCSObjectParams{
+		Bucket: store.Bucket,
+		ID:     key,
+	}); err != nil && !errors.Is(err, storage.ErrObjectNotExist) {
+		return fmt.Errorf("gcsstore: failed to delete composed object: %w", err)
+	}
+
+	if err := store.Service.DeleteObject(ctx, infoParams); err != nil {
+		return fmt.Errorf("gcsstore: failed to delete info object: %w", err)
 	}
 
 	return nil
@@ -335,6 +397,48 @@ func (upload gcsUpload) GetReader(ctx context.Context) (io.ReadCloser, error) {
 	}
 
 	return store.Service.ReadObject(ctx, params)
+}
+
+// chunkObjects returns the names from a FilterObjects call for the prefix <key>_
+// that are chunks of the upload (<key>_<n>), dropping temporary composition
+// objects and objects belonging to other uploads. Empty names represent missing
+// chunks and are kept, so that they cause an error instead of being skipped.
+func chunkObjects(key string, names []string) []string {
+	chunks := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "" {
+			chunks = append(chunks, name)
+			continue
+		}
+		if idx, ok := strings.CutPrefix(name, key+"_"); ok && isDigits(idx) {
+			chunks = append(chunks, name)
+		}
+	}
+	return chunks
+}
+
+// validateUploadID reports whether an upload with the given ID could own objects
+// of another upload. Upload X owns the objects X (composed data), X.info,
+// X_<n> (chunks) and X_tmp_<lvl>_<idx> (temporary composition objects), so:
+//   - An ID ending in .info would store its data in another upload's info
+//     object, letting a client control that upload's info.
+//   - An ID ending in _<digits> would store its data in another upload's
+//     chunk (X_<n>) or temporary object (X_tmp_<lvl>_<idx>, which also ends
+//     in _<digits>), corrupting that upload's data when it is composed.
+//
+// With both rejected, no other combination of these objects can coincide:
+// every object besides X.info is either X itself or ends in _<digits>, and the
+// part before that suffix would then have to be the other upload's ID.
+// GCS object names are case-sensitive and not normalized, so the comparison
+// is exact.
+func validateUploadID(id string) error {
+	if strings.HasSuffix(id, ".info") {
+		return errInvalidUploadID
+	}
+	if i := strings.LastIndex(id, "_"); i != -1 && isDigits(id[i+1:]) {
+		return errInvalidUploadID
+	}
+	return nil
 }
 
 func (store GCSStore) keyWithPrefix(key string) string {

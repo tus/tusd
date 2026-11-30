@@ -20,6 +20,8 @@ func TestNewHandlerWithHooks(t *testing.T) {
 	defer ctrl.Finish()
 
 	store := filestore.New("some-path")
+	store.DirModePerm = 0775
+	store.FileModePerm = 0664
 	config := handler.Config{
 		StoreComposer: handler.NewStoreComposer(),
 	}
@@ -79,6 +81,10 @@ func TestNewHandlerWithHooks(t *testing.T) {
 			RejectUpload: true,
 		}, nil),
 		hookHandler.EXPECT().InvokeHook(HookRequest{
+			Type:  HookPreCreate,
+			Event: event,
+		}).Return(HookResponse{}, error),
+		hookHandler.EXPECT().InvokeHook(HookRequest{
 			Type:  HookPreFinish,
 			Event: event,
 		}).Return(HookResponse{
@@ -89,6 +95,19 @@ func TestNewHandlerWithHooks(t *testing.T) {
 			Type:  HookPreFinish,
 			Event: event,
 		}).Return(HookResponse{}, error),
+		hookHandler.EXPECT().InvokeHook(HookRequest{
+			Type:  HookPreTerminate,
+			Event: event,
+		}).Return(HookResponse{
+			HTTPResponse: response,
+		}, nil),
+		hookHandler.EXPECT().InvokeHook(HookRequest{
+			Type:  HookPreTerminate,
+			Event: event,
+		}).Return(HookResponse{
+			HTTPResponse:      response,
+			RejectTermination: true,
+		}, nil),
 	)
 
 	// The hooks are executed asynchronously, so we don't know their execution order.
@@ -112,7 +131,7 @@ func TestNewHandlerWithHooks(t *testing.T) {
 		Event: event,
 	})
 
-	uploadHandler, err := NewHandlerWithHooks(&config, hookHandler, []HookType{HookPreCreate, HookPostCreate, HookPostReceive, HookPostTerminate, HookPostFinish, HookPreFinish})
+	uploadHandler, err := NewHandlerWithHooks(&config, hookHandler, []HookType{HookPreCreate, HookPostCreate, HookPostReceive, HookPostTerminate, HookPostFinish, HookPreFinish, HookPreTerminate})
 	a.NoError(err)
 
 	// Successful pre-create hook
@@ -138,6 +157,12 @@ func TestNewHandlerWithHooks(t *testing.T) {
 	a.Equal(handler.HTTPResponse{}, resp_got)
 	a.Equal(handler.FileInfoChanges{}, change_got)
 
+	// Pre-create hook with error
+	resp_got, change_got, err = config.PreUploadCreateCallback(event)
+	a.Equal(error, err)
+	a.Equal(handler.HTTPResponse{}, resp_got)
+	a.Equal(handler.FileInfoChanges{}, change_got)
+
 	// Succesful pre-finish hook
 	resp_got, err = config.PreFinishResponseCallback(event)
 	a.NoError(err)
@@ -146,6 +171,27 @@ func TestNewHandlerWithHooks(t *testing.T) {
 	// Pre-finish hook with error
 	resp_got, err = config.PreFinishResponseCallback(event)
 	a.Equal(error, err)
+	a.Equal(handler.HTTPResponse{}, resp_got)
+
+	// Successful pre-terminate hook
+	resp_got, err = config.PreUploadTerminateCallback(event)
+	a.NoError(err)
+	a.Equal(response, resp_got)
+
+	// Pre-terminate hook with rejection
+	resp_got, err = config.PreUploadTerminateCallback(event)
+	a.Equal(handler.Error{
+		ErrorCode: handler.ErrUploadTerminationRejected.ErrorCode,
+		Message:   handler.ErrUploadTerminationRejected.Message,
+		HTTPResponse: handler.HTTPResponse{
+			StatusCode: 200,
+			Body:       "foobar",
+			Header: handler.HTTPHeader{
+				"X-Hello":      "here",
+				"Content-Type": "text/plain; charset=utf-8",
+			},
+		},
+	}, err)
 	a.Equal(handler.HTTPResponse{}, resp_got)
 
 	// Successful post-* hooks

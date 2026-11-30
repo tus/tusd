@@ -3,6 +3,7 @@ package filelocker
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -69,17 +70,25 @@ func TestFileLocker_RequestUnlock(t *testing.T) {
 	locker := New(dir)
 	locker.AcquirerPollInterval = 100 * time.Millisecond
 	locker.HolderPollInterval = 300 * time.Millisecond
-	releaseRequestCalled := false
+
+	// The release callback runs on the holder's poll goroutine, not on the test
+	// goroutine. The channel is closed once lock1 has been released, which lets
+	// the test wait for the callback to finish and orders its effects before
+	// the assertions below.
+	released := make(chan struct{})
 
 	lock1, err := locker.NewLock("one")
 	a.NoError(err)
 	a.NoError(lock1.Lock(context.Background(), func() {
-		releaseRequestCalled = true
+		defer close(released)
 		<-time.After(10 * time.Millisecond)
 		a.NoError(lock1.Unlock())
 	}))
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// Under normal conditions, lock2 is acquired after roughly one holder poll
+	// interval plus one acquirer poll interval (~400ms). The generous timeout
+	// only matters on slow CI runners and does not slow down passing runs.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	lock2, err := locker.NewLock("one")
@@ -89,7 +98,11 @@ func TestFileLocker_RequestUnlock(t *testing.T) {
 	}))
 	a.NoError(lock2.Unlock())
 
-	a.True(releaseRequestCalled)
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("release request was not handled")
+	}
 
 	// Ensure that directory is empty
 	assertEmptyDirectory(dir, a)
@@ -113,6 +126,23 @@ func TestFileLocker_DirectoryNotFound(t *testing.T) {
 		panic("must not be called")
 	})
 	a.Equal(handler.ErrNotFound, err)
+}
+
+// TestFileLocker_IDOutsideOfDirectory ensures that lock and stop files cannot
+// be created outside of the locker's directory.
+func TestFileLocker_IDOutsideOfDirectory(t *testing.T) {
+	a := assert.New(t)
+
+	base := t.TempDir()
+	dir := filepath.Join(base, "locks")
+	a.NoError(os.Mkdir(dir, 0755))
+	locker := New(dir)
+
+	for _, id := range []string{"../upload", "a/../../upload", filepath.Join(base, "upload")} {
+		lock, err := locker.NewLock(id)
+		a.Nil(lock, id)
+		a.Equal(handler.ErrNotFound, err, id)
+	}
 }
 
 func assertEmptyDirectory(dir string, a *assert.Assertions) {

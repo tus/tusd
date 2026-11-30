@@ -17,6 +17,10 @@
 // the HTTP endpoint used for sending requests to, adjust the `BaseEndpoint`
 // option in the AWS SDK For Go V2 (https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/s3#Options).
 //
+// S3Store requires strong read-after-write consistency from the backing store;
+// for multi-instance deployments a distributed Locker must serialize requests
+// per upload (the storage layer performs no conditional writes of its own).
+//
 // # Implementation
 //
 // Once a new tus upload is initiated, multiple objects in S3 are created:
@@ -79,6 +83,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -87,7 +92,7 @@ import (
 	"github.com/tus/tusd/v2/internal/semaphore"
 	"github.com/tus/tusd/v2/internal/uid"
 	"github.com/tus/tusd/v2/pkg/handler"
-	"golang.org/x/exp/slices"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -98,6 +103,9 @@ import (
 // This regular expression matches every character which is not
 // considered valid into a header value according to RFC2616.
 var nonPrintableRegexp = regexp.MustCompile(`[^\x09\x20-\x7E]`)
+
+// errIncompleteUpload is used when a client attempts to download an incomplete upload
+var errIncompleteUpload = handler.NewError("ERR_INCOMPLETE_UPLOAD", "cannot stream non-finished upload", http.StatusBadRequest)
 
 // See the handler.DataStore interface for documentation about the different
 // methods.
@@ -261,6 +269,7 @@ func (store S3Store) UseIn(composer *handler.StoreComposer) {
 	composer.UseTerminater(store)
 	composer.UseConcater(store)
 	composer.UseLengthDeferrer(store)
+	composer.UseContentServer(store)
 }
 
 func (store S3Store) RegisterMetrics(registry prometheus.Registerer) {
@@ -317,6 +326,12 @@ func (store S3Store) NewUpload(ctx context.Context, info handler.FileInfo) (hand
 		objectId = info.ID
 	}
 
+	// If a pre-create hook derives the ID from client input, the ID must not
+	// let this upload's objects overlap with those of another upload.
+	if err := validateObjectID(objectId); err != nil {
+		return nil, err
+	}
+
 	// Convert meta data into a map of pointers for AWS Go SDK, sigh.
 	metadata := make(map[string]string, len(info.MetaData))
 	for key, value := range info.MetaData {
@@ -325,11 +340,15 @@ func (store S3Store) NewUpload(ctx context.Context, info handler.FileInfo) (hand
 
 	// Create the actual multipart upload
 	t := time.Now()
-	res, err := store.Service.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+	multipartUploadInput := &s3.CreateMultipartUploadInput{
 		Bucket:   aws.String(store.Bucket),
 		Key:      store.keyWithPrefix(objectId),
 		Metadata: metadata,
-	})
+	}
+	if fileType, found := info.MetaData["filetype"]; found {
+		multipartUploadInput.ContentType = aws.String(fileType)
+	}
+	res, err := store.Service.CreateMultipartUpload(ctx, multipartUploadInput)
 	store.observeRequestDuration(t, metricCreateMultipartUpload)
 	if err != nil {
 		return nil, fmt.Errorf("s3store: unable to create multipart upload:\n%s", err)
@@ -421,6 +440,11 @@ func (upload *s3Upload) WriteChunk(ctx context.Context, offset int64, src io.Rea
 		if err := store.deleteIncompletePartForUpload(ctx, upload.objectId); err != nil {
 			return 0, err
 		}
+		// The ".part" object is gone now. Keep the cached size consistent so a
+		// FinishUpload later in this same request (on this same upload object)
+		// does not act on a stale non-zero incompletePartSize. uploadParts below
+		// re-sets it if it parks a new incomplete part.
+		upload.incompletePartSize = 0
 
 		// Prepend an incomplete part, if necessary and adapt the offset
 		src = io.MultiReader(incompletePartFile, src)
@@ -431,10 +455,7 @@ func (upload *s3Upload) WriteChunk(ctx context.Context, offset int64, src io.Rea
 
 	// The size of the incomplete part should not be counted, because the
 	// process of the incomplete part should be fully transparent to the user.
-	bytesUploaded = bytesUploaded - incompletePartSize
-	if bytesUploaded < 0 {
-		bytesUploaded = 0
-	}
+	bytesUploaded = max(bytesUploaded-incompletePartSize, 0)
 
 	upload.info.Offset += bytesUploaded
 
@@ -469,8 +490,7 @@ func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Re
 	}()
 	go partProducer.produce(producerCtx, optimalPartSize)
 
-	var wg sync.WaitGroup
-	var uploadErr error
+	var eg errgroup.Group
 
 	for {
 		// We acquire the semaphore before starting the goroutine to avoid
@@ -497,10 +517,8 @@ func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Re
 			}
 			upload.parts = append(upload.parts, part)
 
-			wg.Add(1)
-			go func(file io.ReadSeeker, part *s3Part, closePart func() error) {
+			eg.Go(func() error {
 				defer upload.store.releaseUploadSemaphore()
-				defer wg.Done()
 
 				t := time.Now()
 				uploadPartInput := &s3.UploadPartInput{
@@ -509,39 +527,46 @@ func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Re
 					UploadId:   aws.String(upload.multipartId),
 					PartNumber: aws.Int32(part.number),
 				}
-				etag, err := upload.putPartForUpload(ctx, uploadPartInput, file, part.size)
+				etag, err := upload.putPartForUpload(ctx, uploadPartInput, partfile, part.size)
 				store.observeRequestDuration(t, metricUploadPart)
-				if err != nil {
-					uploadErr = err
-				} else {
+				if err == nil {
 					part.etag = etag
 				}
-				if cerr := closePart(); cerr != nil && uploadErr == nil {
-					uploadErr = cerr
-				}
-			}(partfile, part, closePart)
-		} else {
-			wg.Add(1)
-			go func(file io.ReadSeeker, closePart func() error) {
-				defer upload.store.releaseUploadSemaphore()
-				defer wg.Done()
 
-				if err := store.putIncompletePartForUpload(ctx, upload.objectId, file); err != nil {
-					uploadErr = err
+				cerr := closePart()
+				if err != nil {
+					return err
 				}
-				if cerr := closePart(); cerr != nil && uploadErr == nil {
-					uploadErr = cerr
+				if cerr != nil {
+					return cerr
 				}
-				upload.incompletePartSize = partsize
-			}(partfile, closePart)
+				return nil
+			})
+		} else {
+			eg.Go(func() error {
+				defer upload.store.releaseUploadSemaphore()
+
+				err := store.putIncompletePartForUpload(ctx, upload.objectId, partfile)
+				if err == nil {
+					upload.incompletePartSize = partsize
+				}
+
+				cerr := closePart()
+				if err != nil {
+					return err
+				}
+				if cerr != nil {
+					return cerr
+				}
+				return nil
+			})
 		}
 
 		bytesUploaded += partsize
 		nextPartNum += 1
 	}
 
-	wg.Wait()
-
+	uploadErr := eg.Wait()
 	if uploadErr != nil {
 		return 0, uploadErr
 	}
@@ -749,7 +774,7 @@ func (upload s3Upload) GetReader(ctx context.Context) (io.ReadCloser, error) {
 	})
 	if err == nil {
 		// The multipart upload still exists, which means we cannot download it yet
-		return nil, handler.NewError("ERR_INCOMPLETE_UPLOAD", "cannot stream non-finished upload", http.StatusBadRequest)
+		return nil, errIncompleteUpload
 	}
 
 	// The AWS Go SDK v2 has a bug where types.NoSuchUpload is not returned,
@@ -768,7 +793,7 @@ func (upload s3Upload) Terminate(ctx context.Context) error {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	errs := make([]error, 0, 3)
+	errCh := make(chan error, 4)
 
 	go func() {
 		defer wg.Done()
@@ -780,7 +805,7 @@ func (upload s3Upload) Terminate(ctx context.Context) error {
 			UploadId: aws.String(upload.multipartId),
 		})
 		if err != nil && !isAwsError[*types.NoSuchUpload](err) {
-			errs = append(errs, err)
+			errCh <- err
 		}
 	}()
 
@@ -805,35 +830,103 @@ func (upload s3Upload) Terminate(ctx context.Context) error {
 				Quiet: aws.Bool(true),
 			},
 		})
-
 		if err != nil {
-			errs = append(errs, err)
+			errCh <- err
 			return
 		}
 
 		for _, s3Err := range res.Errors {
 			if *s3Err.Code != "NoSuchKey" {
-				errs = append(errs, fmt.Errorf("AWS S3 Error (%s) for object %s: %s", *s3Err.Code, *s3Err.Key, *s3Err.Message))
+				errCh <- fmt.Errorf("AWS S3 Error (%s) for object %s: %s", *s3Err.Code, *s3Err.Key, *s3Err.Message)
 			}
 		}
 	}()
 
 	wg.Wait()
 
-	if len(errs) > 0 {
-		return newMultiError(errs)
+	close(errCh)
+	errs := make([]error, 0, 4)
+	for err := range errCh {
+		errs = append(errs, err)
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (upload s3Upload) FinishUpload(ctx context.Context) error {
 	store := upload.store
 
-	// Get uploaded parts
-	_, parts, _, err := upload.getInternalInfo(ctx)
+	// Get uploaded parts and whether an incomplete part is lingering.
+	info, parts, incompletePartSize, err := upload.getInternalInfo(ctx)
 	if err != nil {
 		return err
+	}
+
+	// A sub-MinPartSize tail can be parked in a ".part" object instead of a real
+	// multipart part (e.g. a deferred-length upload whose final chunk was written
+	// while the length was still deferred). Completing without it would silently
+	// drop its bytes, so when such an incomplete part lingers, use the now-known
+	// declared size to decide what to do with it. When there is no incomplete part
+	// (the common case, and the concatenation path, which builds parts without
+	// real sizes), complete with the multipart parts as-is.
+	if incompletePartSize > 0 {
+		var partsSize int64
+		for _, part := range parts {
+			partsSize += part.size
+		}
+
+		switch {
+		case partsSize == info.Size:
+			// The declared size is already covered by the multipart parts, so the
+			// leftover incomplete part is stale (e.g. a completion that was retried
+			// after the part was promoted but before the ".part" object was deleted).
+			// Remove it, but do not promote it again.
+			if err := store.deleteIncompletePartForUpload(ctx, upload.objectId); err != nil {
+				return err
+			}
+		case partsSize+incompletePartSize == info.Size:
+			// Promote the parked tail into a real final part before completing.
+			incompletePartFile, err := store.downloadIncompletePartForUpload(ctx, upload.objectId)
+			if err != nil {
+				return err
+			}
+			if incompletePartFile == nil {
+				return fmt.Errorf("s3store: expected an incomplete part file for upload %s but did not get any", upload.objectId)
+			}
+			defer cleanUpTempFile(incompletePartFile)
+
+			// Number the promoted part after the last real part. Using the last
+			// part's number (rather than len(parts)) keeps this robust to any gaps
+			// in what ListParts returned.
+			partNumber := int32(1)
+			if len(parts) > 0 {
+				partNumber = parts[len(parts)-1].number + 1
+			}
+
+			t := time.Now()
+			etag, err := upload.putPartForUpload(ctx, &s3.UploadPartInput{
+				Bucket:     aws.String(store.Bucket),
+				Key:        store.keyWithPrefix(upload.objectId),
+				UploadId:   aws.String(upload.multipartId),
+				PartNumber: aws.Int32(partNumber),
+			}, incompletePartFile, incompletePartSize)
+			store.observeRequestDuration(t, metricUploadPart)
+			if err != nil {
+				return err
+			}
+
+			parts = append(parts, &s3Part{
+				etag:   etag,
+				number: partNumber,
+				size:   incompletePartSize,
+			})
+
+			if err := store.deleteIncompletePartForUpload(ctx, upload.objectId); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("s3store: cannot finish upload %s: multipart parts (%d bytes) plus incomplete part (%d bytes) do not match the declared size (%d bytes)", upload.objectId, partsSize, incompletePartSize, info.Size)
+		}
 	}
 
 	if len(parts) == 0 {
@@ -939,7 +1032,9 @@ func (upload *s3Upload) concatUsingDownload(ctx context.Context, partialUploads 
 	}
 
 	// Seek to the beginning of the file, so the entire file is being uploaded
-	file.Seek(0, 0)
+	if _, err := file.Seek(0, 0); err != nil {
+		return err
+	}
 
 	// Upload the entire file to S3
 	_, err = store.Service.PutObject(ctx, &s3.PutObjectInput{
@@ -969,47 +1064,42 @@ func (upload *s3Upload) concatUsingDownload(ctx context.Context, partialUploads 
 func (upload *s3Upload) concatUsingMultipart(ctx context.Context, partialUploads []handler.Upload) error {
 	store := upload.store
 
-	numPartialUploads := len(partialUploads)
-	errs := make([]error, 0, numPartialUploads)
+	upload.parts = make([]*s3Part, len(partialUploads))
 
 	// Copy partial uploads concurrently
-	var wg sync.WaitGroup
-	wg.Add(numPartialUploads)
+	var eg errgroup.Group
 	for i, partialUpload := range partialUploads {
+
 		// Part numbers must be in the range of 1 to 10000, inclusive. Since
 		// slice indexes start at 0, we add 1 to ensure that i >= 1.
 		partNumber := int32(i + 1)
 		partialS3Upload := partialUpload.(*s3Upload)
 
-		upload.parts = append(upload.parts, &s3Part{
-			number: partNumber,
-			size:   -1,
-			etag:   "",
-		})
-
-		go func(partNumber int32, sourceObject string) {
-			defer wg.Done()
-
+		eg.Go(func() error {
 			res, err := store.Service.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
 				Bucket:     aws.String(store.Bucket),
 				Key:        store.keyWithPrefix(upload.objectId),
 				UploadId:   aws.String(upload.multipartId),
 				PartNumber: aws.Int32(partNumber),
-				CopySource: aws.String(store.Bucket + "/" + *store.keyWithPrefix(sourceObject)),
+				CopySource: aws.String(store.Bucket + "/" + *store.keyWithPrefix(partialS3Upload.objectId)),
 			})
 			if err != nil {
-				errs = append(errs, err)
-				return
+				return err
 			}
 
-			upload.parts[partNumber-1].etag = *res.CopyPartResult.ETag
-		}(partNumber, partialS3Upload.objectId)
+			upload.parts[partNumber-1] = &s3Part{
+				number: partNumber,
+				size:   -1, // -1 is fine here bcause FinishUpload does not need this info.
+				etag:   *res.CopyPartResult.ETag,
+			}
+
+			return nil
+		})
 	}
 
-	wg.Wait()
-
-	if len(errs) > 0 {
-		return newMultiError(errs)
+	err := eg.Wait()
+	if err != nil {
+		return err
 	}
 
 	return upload.FinishUpload(ctx)
@@ -1077,6 +1167,14 @@ func (store S3Store) downloadIncompletePartForUpload(ctx context.Context, upload
 	if err != nil {
 		return nil, err
 	}
+	// On success, the caller takes ownership of the file and is responsible for
+	// cleaning it up. On any error, we must remove it here, or it would leak.
+	success := false
+	defer func() {
+		if !success {
+			cleanUpTempFile(partFile)
+		}
+	}()
 
 	n, err := io.Copy(partFile, incompleteUploadObject.Body)
 	store.observeRequestDuration(t, metricGetPartObject)
@@ -1092,6 +1190,7 @@ func (store S3Store) downloadIncompletePartForUpload(ctx context.Context, upload
 		return nil, err
 	}
 
+	success = true
 	return partFile, nil
 }
 
@@ -1143,8 +1242,39 @@ func (store S3Store) deleteIncompletePartForUpload(ctx context.Context, uploadId
 		Bucket: aws.String(store.Bucket),
 		Key:    store.metadataKeyWithPrefix(uploadId + ".part"),
 	})
-	store.observeRequestDuration(t, metricPutPartObject)
+	store.observeRequestDuration(t, metricDeletePartObject)
 	return err
+}
+
+// errInvalidUploadID is returned by NewUpload for IDs whose objects could collide
+// with another upload's objects.
+var errInvalidUploadID = handler.NewError("ERR_INVALID_UPLOAD_ID", "upload ID must not end in .info or .part (ignoring case and trailing dots and spaces)", http.StatusInternalServerError)
+
+// validateObjectID reports whether an upload with the given object ID could
+// store its data in another upload's metadata objects. Upload X stores its data
+// in <ObjectPrefix>/X and its metadata in <MetadataObjectPrefix>/X.info and
+// <MetadataObjectPrefix>/X.part, where MetadataObjectPrefix defaults to
+// ObjectPrefix. An object ID ending in .info or .part would therefore write its
+// data into another upload's info object (letting a client control that upload's
+// info) or its incomplete part.
+//
+// The check also applies when a distinct MetadataObjectPrefix is set. Such a
+// prefix does not separate the namespaces if one prefix contains the other:
+// with ObjectPrefix "uploads" and MetadataObjectPrefix "uploads/meta", the ID
+// "meta/X.info" still names X's info object. Data and metadata keys can only
+// coincide if the data key ends in .info or .part, so rejecting these suffixes
+// is sufficient in every configuration, at no cost for regular IDs.
+//
+// AWS S3 keys are case-sensitive and not normalized, but S3-compatible servers
+// that keep objects as files may map keys onto file systems that ignore case
+// or trailing dots and spaces (macOS, Windows). Like filestore, the check
+// therefore ignores case and trailing dots/spaces.
+func validateObjectID(objectId string) error {
+	name := strings.ToLower(strings.TrimRight(objectId, ". "))
+	if strings.HasSuffix(name, ".info") || strings.HasSuffix(name, ".part") {
+		return errInvalidUploadID
+	}
+	return nil
 }
 
 func splitIds(id string) (objectId, multipartId string) {

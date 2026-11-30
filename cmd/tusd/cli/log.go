@@ -2,9 +2,8 @@ package cli
 
 import (
 	"log"
-	"os"
-
 	"log/slog"
+	"os"
 )
 
 var stdout = log.New(os.Stdout, "", log.LstdFlags|log.Lmicroseconds)
@@ -59,4 +58,12 @@ type logWriter struct {
 func (l logWriter) Write(msg []byte) (int, error) {
 	l.logger.Print(string(msg))
 	return len(msg), nil
+}
+
+func printStartupLog(msg string, args ...interface{}) {
+	if !Flags.ShowStartupLogs {
+		return
+	}
+
+	stdout.Printf(msg, args...)
 }

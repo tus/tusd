@@ -71,7 +71,10 @@ outerloop:
 		select {
 		case spp.files <- file:
 		case <-ctx.Done():
-			// We are told to stop producing. Stop producing.
+			// We are told to stop producing. The part that was just read was not
+			// handed to the consumer, so we must clean it up ourselves. Otherwise,
+			// its temporary file would remain on disk.
+			file.closeReader()
 			break outerloop
 		}
 	}
@@ -109,7 +112,10 @@ func (spp *s3PartProducer) nextPart(size int64) (fileChunk, bool, error) {
 		spp.diskWriteDurationMetric.Observe(ms)
 
 		// Seek to the beginning of the file
-		file.Seek(0, 0)
+		if _, err := file.Seek(0, 0); err != nil {
+			cleanUpTempFile(file)
+			return fileChunk{}, false, err
+		}
 
 		return fileChunk{
 			reader: file,

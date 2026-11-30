@@ -2,11 +2,11 @@ package handler
 
 import (
 	"errors"
+	"log/slog"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
-
-	"log/slog"
 )
 
 // Config provides a way to configure the Handler depending on your needs.
@@ -33,9 +33,12 @@ type Config struct {
 	// DisableTermination indicates whether the server will refuse termination
 	// requests of the uploaded file, by not mounting the DELETE handler.
 	DisableTermination bool
+	// DisableConcatenation indicates whether the server will refuse POST requests
+	// for creating uploads that use the concatenation extension.
+	DisableConcatenation bool
 	// Cors can be used to customize the handling of Cross-Origin Resource Sharing (CORS).
 	// See the CorsConfig struct for more details.
-	// Defaults to DefaultCorsConfig.
+	// Defaults to DefaultCorsConfig, without GET or DELETE if downloads or termination are disabled.
 	Cors *CorsConfig
 	// NotifyCompleteUploads indicates whether sending notifications about
 	// completed uploads using the CompleteUploads channel should be enabled.
@@ -75,6 +78,13 @@ type Config struct {
 	// If the error is non-nil, the error will be forwarded to the client. Furthermore,
 	// HTTPResponse will be ignored and the error value can contain values for the HTTP response.
 	PreFinishResponseCallback func(hook HookEvent) (HTTPResponse, error)
+	// PreUploadTerminateCallback will be invoked on DELETE requests before an upload is terminated,
+	// giving the application the opportunity to reject the termination. For example, to ensure resources
+	// used by other services are not deleted.
+	// If the callback returns no error, optional values from HTTPResponse will be contained in the HTTP response.
+	// If the error is non-nil, the error will be forwarded to the client. Furthermore,
+	// HTTPResponse will be ignored and the error value can contain values for the HTTP response.
+	PreUploadTerminateCallback func(hook HookEvent) (HTTPResponse, error)
 	// GracefulRequestCompletionTimeout is the timeout for operations to complete after an HTTP
 	// request has ended (successfully or by error). For example, if an HTTP request is interrupted,
 	// instead of stopping immediately, the handler and data store will be given some additional
@@ -107,6 +117,7 @@ type CorsConfig struct {
 	// AllowOrigin is a regular expression used to check if a request is allowed to participate in the
 	// CORS protocol. If the request's Origin header matches the regular expression, CORS is allowed.
 	// If not, a 403 Forbidden response is sent, rejecting the CORS request.
+	// The expression can match any part of the header, so anchor it, e.g. `^https://example\.com$`.
 	AllowOrigin *regexp.Regexp
 	// AllowCredentials defines whether the `Access-Control-Allow-Credentials: true` header should be
 	// included in CORS responses. This allows clients to share credentials using the Cookie and
@@ -188,7 +199,14 @@ func (config *Config) validate() error {
 	}
 
 	if config.Cors == nil {
-		config.Cors = &DefaultCorsConfig
+		cors := DefaultCorsConfig
+		if config.DisableDownload {
+			cors.AllowMethods = strings.Replace(cors.AllowMethods, ", GET", "", 1)
+		}
+		if !config.StoreComposer.UsesTerminater || config.DisableTermination {
+			cors.AllowMethods = strings.Replace(cors.AllowMethods, ", DELETE", "", 1)
+		}
+		config.Cors = &cors
 	}
 
 	return nil
