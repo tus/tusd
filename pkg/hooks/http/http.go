@@ -6,7 +6,6 @@ package http
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -21,10 +20,12 @@ import (
 )
 
 type HttpHook struct {
-	Endpoint           string
-	MaxRetries         int
-	Backoff            time.Duration
-	ForwardHeaders     []string
+	Endpoint       string
+	MaxRetries     int
+	Backoff        time.Duration
+	ForwardHeaders []string
+	// Timeout is the maximum duration for a single hook request. A value of zero
+	// disables the timeout.
 	Timeout            time.Duration
 	SizeLimit          int64
 	InsecureSkipVerify bool
@@ -71,12 +72,7 @@ func (h HttpHook) InvokeHook(hookReq hooks.HookRequest) (hookRes hooks.HookRespo
 		return hookRes, err
 	}
 
-	ctx := hookReq.Event.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, h.Timeout)
+	ctx, cancel := hooks.InvocationContext(hookReq, h.Timeout)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", h.Endpoint, bytes.NewBuffer(jsonInfo))
