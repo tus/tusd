@@ -144,6 +144,7 @@ func TestEmptyUpload(t *testing.T) {
 func TestNewUploadRejectsCollidingIDs(t *testing.T) {
 	for _, tc := range []struct {
 		id                   string
+		key                  string
 		objectPrefix         string
 		metadataObjectPrefix string
 	}{
@@ -164,8 +165,13 @@ func TestNewUploadRejectsCollidingIDs(t *testing.T) {
 		{id: "meta/other.info", objectPrefix: "uploads", metadataObjectPrefix: "uploads/meta"},
 		{id: "meta/other.part", metadataObjectPrefix: "meta"},
 		{id: "other.info", objectPrefix: "uploads", metadataObjectPrefix: "metadata"},
+		// An object key customized by the pre-create hook must not collide either,
+		// even if the upload ID itself is harmless.
+		{id: "uploadId", key: "other.info"},
+		{id: "uploadId", key: "other.Part "},
+		{id: "uploadId", key: "meta/other.info", objectPrefix: "uploads", metadataObjectPrefix: "uploads/meta"},
 	} {
-		t.Run(tc.id, func(t *testing.T) {
+		t.Run(tc.id+"/"+tc.key, func(t *testing.T) {
 			mockCtrl := gomock.NewController(t)
 			defer mockCtrl.Finish()
 
@@ -176,7 +182,11 @@ func TestNewUploadRejectsCollidingIDs(t *testing.T) {
 			store.ObjectPrefix = tc.objectPrefix
 			store.MetadataObjectPrefix = tc.metadataObjectPrefix
 
-			upload, err := store.NewUpload(context.Background(), handler.FileInfo{ID: tc.id, Size: 500})
+			info := handler.FileInfo{ID: tc.id, Size: 500}
+			if tc.key != "" {
+				info.Storage = map[string]string{"Key": tc.key}
+			}
+			upload, err := store.NewUpload(context.Background(), info)
 			assert.Nil(t, upload)
 			var handlerErr handler.Error
 			assert.True(t, errors.As(err, &handlerErr))
@@ -720,8 +730,8 @@ func TestFinishUploadPromotesIncompletePart(t *testing.T) {
 	store.MaxMultipartParts = 10000
 	store.MaxObjectSize = 5 * 1024 * 1024 * 1024 * 1024
 
-	deferredInfoJSON := `{"ID":"uploadId+multipartId","Size":0,"SizeIsDeferred":true,"Offset":0,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","Type":"s3store"}}`
-	finishedInfoJSON := `{"ID":"uploadId+multipartId","Size":6,"SizeIsDeferred":false,"Offset":6,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","Type":"s3store"}}`
+	deferredInfoJSON := `{"ID":"uploadId","Size":0,"SizeIsDeferred":true,"Offset":0,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","MultipartUpload":"multipartId","Type":"s3store"}}`
+	finishedInfoJSON := `{"ID":"uploadId","Size":6,"SizeIsDeferred":false,"Offset":6,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","MultipartUpload":"multipartId","Type":"s3store"}}`
 
 	// 1. NewUpload(SizeIsDeferred: true)
 	s3obj.EXPECT().CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{
@@ -824,24 +834,24 @@ func TestFinishUploadPromotesIncompletePart(t *testing.T) {
 	_, err := store.NewUpload(ctx, handler.FileInfo{ID: "uploadId", SizeIsDeferred: true})
 	assert.Nil(err)
 
-	upload1, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload1, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	n, err := upload1.WriteChunk(ctx, 0, bytes.NewReader([]byte("1234")))
 	assert.Nil(err)
 	assert.Equal(int64(4), n)
 
-	upload2, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload2, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	n, err = upload2.WriteChunk(ctx, 4, bytes.NewReader([]byte("56")))
 	assert.Nil(err)
 	assert.Equal(int64(2), n)
 
-	upload3, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload3, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	err = store.AsLengthDeclarableUpload(upload3).DeclareLength(ctx, 6)
 	assert.Nil(err)
 
-	upload4, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload4, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	err = upload4.FinishUpload(ctx)
 	assert.Nil(err)
@@ -863,8 +873,8 @@ func TestFinishUploadPromotesIncompletePartWhenNoRealParts(t *testing.T) {
 	store.MaxMultipartParts = 10000
 	store.MaxObjectSize = 5 * 1024 * 1024 * 1024 * 1024
 
-	deferredInfoJSON := `{"ID":"uploadId+multipartId","Size":0,"SizeIsDeferred":true,"Offset":0,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","Type":"s3store"}}`
-	finishedInfoJSON := `{"ID":"uploadId+multipartId","Size":2,"SizeIsDeferred":false,"Offset":2,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","Type":"s3store"}}`
+	deferredInfoJSON := `{"ID":"uploadId","Size":0,"SizeIsDeferred":true,"Offset":0,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","MultipartUpload":"multipartId","Type":"s3store"}}`
+	finishedInfoJSON := `{"ID":"uploadId","Size":2,"SizeIsDeferred":false,"Offset":2,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","MultipartUpload":"multipartId","Type":"s3store"}}`
 
 	// 1. NewUpload(SizeIsDeferred: true)
 	s3obj.EXPECT().CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{
@@ -938,18 +948,18 @@ func TestFinishUploadPromotesIncompletePartWhenNoRealParts(t *testing.T) {
 	_, err := store.NewUpload(ctx, handler.FileInfo{ID: "uploadId", SizeIsDeferred: true})
 	assert.Nil(err)
 
-	upload1, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload1, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	n, err := upload1.WriteChunk(ctx, 0, bytes.NewReader([]byte("56")))
 	assert.Nil(err)
 	assert.Equal(int64(2), n)
 
-	upload2, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload2, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	err = store.AsLengthDeclarableUpload(upload2).DeclareLength(ctx, 2)
 	assert.Nil(err)
 
-	upload3, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload3, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	err = upload3.FinishUpload(ctx)
 	assert.Nil(err)
@@ -972,7 +982,7 @@ func TestFinishUploadDoesNotDuplicateAlreadyPromotedPart(t *testing.T) {
 	store.MaxMultipartParts = 10000
 	store.MaxObjectSize = 5 * 1024 * 1024 * 1024 * 1024
 
-	finishedInfoJSON := `{"ID":"uploadId+multipartId","Size":6,"SizeIsDeferred":false,"Offset":6,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","Type":"s3store"}}`
+	finishedInfoJSON := `{"ID":"uploadId","Size":6,"SizeIsDeferred":false,"Offset":6,"MetaData":null,"IsPartial":false,"IsFinal":false,"PartialUploads":null,"Storage":{"Bucket":"bucket","Key":"uploadId","MultipartUpload":"multipartId","Type":"s3store"}}`
 
 	s3obj.EXPECT().GetObject(context.Background(), &s3.GetObjectInput{
 		Bucket: aws.String("bucket"), Key: aws.String("uploadId.info"),
@@ -999,7 +1009,7 @@ func TestFinishUploadDoesNotDuplicateAlreadyPromotedPart(t *testing.T) {
 
 	ctx := context.Background()
 
-	upload, err := store.GetUpload(ctx, "uploadId+multipartId")
+	upload, err := store.GetUpload(ctx, "uploadId")
 	assert.Nil(err)
 	err = upload.FinishUpload(ctx)
 	assert.Nil(err)
@@ -1823,71 +1833,6 @@ func TestWriteChunkCleansUpTempFiles(t *testing.T) {
 	assert.Equal(len(files), 0)
 }
 
-// errReader returns some data and then fails, simulating a connection error
-// while downloading an object's body.
-type errReader struct {
-	data []byte
-	err  error
-}
-
-func (r *errReader) Read(p []byte) (int, error) {
-	if len(r.data) == 0 {
-		return 0, r.err
-	}
-	n := copy(p, r.data)
-	r.data = r.data[n:]
-	return n, nil
-}
-
-func TestDownloadIncompletePartCleansUpTempFileOnError(t *testing.T) {
-	tests := []struct {
-		name        string
-		body        io.Reader
-		expectedErr string
-	}{
-		{
-			name:        "body read error",
-			body:        &errReader{data: []byte("1234"), err: errors.New("connection reset")},
-			expectedErr: "connection reset",
-		},
-		{
-			name:        "short read",
-			body:        bytes.NewReader([]byte("1234")),
-			expectedErr: "short read of incomplete upload",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			mockCtrl := gomock.NewController(t)
-			defer mockCtrl.Finish()
-			assert := assert.New(t)
-
-			tempDir := t.TempDir()
-
-			s3obj := NewMockS3API(mockCtrl)
-			store := New("bucket", s3obj)
-			store.TemporaryDirectory = tempDir
-
-			s3obj.EXPECT().GetObject(context.Background(), &s3.GetObjectInput{
-				Bucket: aws.String("bucket"),
-				Key:    aws.String("uploadId.part"),
-			}).Return(&s3.GetObjectOutput{
-				Body:          io.NopCloser(test.body),
-				ContentLength: aws.Int64(10),
-			}, nil)
-
-			file, err := store.downloadIncompletePartForUpload(context.Background(), "uploadId")
-			assert.Nil(file)
-			assert.EqualError(err, test.expectedErr)
-
-			files, err := os.ReadDir(tempDir)
-			assert.Nil(err)
-			assert.Empty(files)
-		})
-	}
-}
-
 // TestObjectPrefix asserts an entire upload flow when ObjectPrefix is set,
 // including creating, resuming and finishing an upload.
 func TestObjectPrefix(t *testing.T) {
@@ -2305,4 +2250,69 @@ func TestCustomKeyAndBucket(t *testing.T) {
 	// 6. Complete upload
 	err = upload2.FinishUpload(context.Background())
 	assert.Nil(err)
+}
+
+// errReader returns some data and then fails, simulating a connection error
+// while downloading an object's body.
+type errReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestDownloadIncompletePartCleansUpTempFileOnError(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        io.Reader
+		expectedErr string
+	}{
+		{
+			name:        "body read error",
+			body:        &errReader{data: []byte("1234"), err: errors.New("connection reset")},
+			expectedErr: "connection reset",
+		},
+		{
+			name:        "short read",
+			body:        bytes.NewReader([]byte("1234")),
+			expectedErr: "short read of incomplete upload",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			assert := assert.New(t)
+
+			tempDir := t.TempDir()
+
+			s3obj := NewMockS3API(mockCtrl)
+			store := New("bucket", s3obj)
+			store.TemporaryDirectory = tempDir
+
+			s3obj.EXPECT().GetObject(context.Background(), &s3.GetObjectInput{
+				Bucket: aws.String("bucket"),
+				Key:    aws.String("uploadId.part"),
+			}).Return(&s3.GetObjectOutput{
+				Body:          io.NopCloser(test.body),
+				ContentLength: aws.Int64(10),
+			}, nil)
+
+			file, err := store.downloadIncompletePartForUpload(context.Background(), "uploadId")
+			assert.Nil(file)
+			assert.EqualError(err, test.expectedErr)
+
+			files, err := os.ReadDir(tempDir)
+			assert.Nil(err)
+			assert.Empty(files)
+		})
+	}
 }

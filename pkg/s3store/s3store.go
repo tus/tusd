@@ -777,11 +777,11 @@ func (store S3Store) fetchInfo(ctx context.Context, uploadId string, fallbackMul
 }
 
 func (upload s3Upload) GetReader(ctx context.Context) (io.ReadCloser, error) {
-	// If the uplload is not yet complete, we cannot download the file. There is no way to retrieve
+	// If the upload is not yet complete, we cannot download the file. There is no way to retrieve
 	// the content of an incomplete multipart upload.
 	isComplete := !upload.info.SizeIsDeferred && upload.info.Offset == upload.info.Size
 	if !isComplete {
-		return nil, handler.NewError("ERR_INCOMPLETE_UPLOAD", "cannot stream non-finished upload", http.StatusBadRequest)
+		return nil, errIncompleteUpload
 	}
 
 	store := upload.store
@@ -929,7 +929,7 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 
 			t := time.Now()
 			etag, err := upload.putPartForUpload(ctx, &s3.UploadPartInput{
-				Bucket:     aws.String(store.Bucket),
+				Bucket:     aws.String(upload.objectBucket),
 				Key:        aws.String(upload.objectKey),
 				UploadId:   aws.String(upload.multipartId),
 				PartNumber: aws.Int32(partNumber),
@@ -968,7 +968,7 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 			return err
 		}
 
-		upload.parts = []*s3Part{
+		parts = []*s3Part{
 			{
 				etag:   *res.ETag,
 				number: 1,
@@ -980,9 +980,9 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 
 	// Transform the []*s3.Part slice to a []*s3.CompletedPart slice for the next
 	// request.
-	completedParts := make([]types.CompletedPart, len(upload.parts))
+	completedParts := make([]types.CompletedPart, len(parts))
 
-	for index, part := range upload.parts {
+	for index, part := range parts {
 		completedParts[index] = types.CompletedPart{
 			ETag:       aws.String(part.etag),
 			PartNumber: aws.Int32(part.number),

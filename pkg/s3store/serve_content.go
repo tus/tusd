@@ -20,7 +20,7 @@ func (store S3Store) AsServableUpload(upload handler.Upload) handler.ServableUpl
 
 func (upload *s3Upload) ServeContent(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	input := &s3.GetObjectInput{
-		Bucket: aws.String(upload.store.Bucket),
+		Bucket: aws.String(upload.objectBucket),
 		Key:    aws.String(upload.objectKey),
 	}
 
