@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tus/tusd/v2/pkg/handler"
 	"github.com/tus/tusd/v2/pkg/hooks"
 )
 
@@ -55,6 +57,23 @@ func TestTimeoutDisabled(t *testing.T) {
 	hook := newTestHook(t, 100*time.Millisecond, 0)
 
 	res, err := hook.InvokeHook(hooks.HookRequest{Type: hooks.HookPreCreate})
+	require.NoError(t, err)
+	assert.True(t, res.RejectUpload)
+}
+
+// TestRequestContextIgnored ensures that the hook request is not cancelled when the
+// context of the hook event is cancelled, so that asynchronous hooks can complete
+// after the request has ended.
+func TestRequestContextIgnored(t *testing.T) {
+	hook := newTestHook(t, 100*time.Millisecond, 10*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res, err := hook.InvokeHook(hooks.HookRequest{
+		Type:  hooks.HookPostFinish,
+		Event: handler.HookEvent{Context: ctx},
+	})
 	require.NoError(t, err)
 	assert.True(t, res.RejectUpload)
 }

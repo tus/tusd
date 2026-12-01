@@ -6,7 +6,6 @@ package http
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -73,16 +72,8 @@ func (h HttpHook) InvokeHook(hookReq hooks.HookRequest) (hookRes hooks.HookRespo
 		return hookRes, err
 	}
 
-	ctx := hookReq.Event.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	if h.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, h.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := hooks.InvocationContext(hookReq, h.Timeout)
+	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", h.Endpoint, bytes.NewBuffer(jsonInfo))
 	if err != nil {

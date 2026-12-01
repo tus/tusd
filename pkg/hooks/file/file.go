@@ -40,12 +40,8 @@ func (FileHook) Setup() error {
 func (h FileHook) InvokeHook(req hooks.HookRequest) (res hooks.HookResponse, err error) {
 	hookPath := h.Directory + string(os.PathSeparator) + string(req.Type)
 
-	ctx := context.Background()
-	if h.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, h.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := hooks.InvocationContext(req, h.Timeout)
+	defer cancel()
 
 	// exec.CommandContext kills the process once the context is done.
 	cmd := exec.CommandContext(ctx, hookPath)

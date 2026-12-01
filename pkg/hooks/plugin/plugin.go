@@ -112,30 +112,25 @@ func (g *HookHandlerRPC) Setup() error {
 }
 
 func (g *HookHandlerRPC) InvokeHook(req hooks.HookRequest) (res hooks.HookResponse, err error) {
+	ctx, cancel := hooks.InvocationContext(req, g.timeout)
+	defer cancel()
+
 	// Empty the context field because it is no usable in the plugin and
 	// we would get runtime errors like:
 	//  gob: type not registered for interface: context.cancelCtx
 	req.Event.Context = nil
 
-	if g.timeout <= 0 {
-		err = g.client.Call("Plugin.InvokeHook", req, &res)
-		return res, err
-	}
-
 	// net/rpc does not support contexts or deadlines, so we start the call
-	// asynchronously and stop waiting for it once the timeout is reached.
+	// asynchronously and stop waiting for it once the context is done.
 	// The late response, if any, is discarded by net/rpc. We decode into a
 	// separate value, so a late response cannot race with our return value.
 	var callRes hooks.HookResponse
 	call := g.client.Go("Plugin.InvokeHook", req, &callRes, make(chan *rpc.Call, 1))
 
-	timer := time.NewTimer(g.timeout)
-	defer timer.Stop()
-
 	select {
 	case <-call.Done:
 		return callRes, call.Error
-	case <-timer.C:
+	case <-ctx.Done():
 		return res, fmt.Errorf("plugin hook %s timed out after %s", req.Type, g.timeout)
 	}
 }

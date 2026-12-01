@@ -4,7 +4,6 @@
 package grpc
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -92,13 +91,8 @@ func (g *GrpcHook) Setup() error {
 }
 
 func (g *GrpcHook) InvokeHook(hookReq hooks.HookRequest) (hookRes hooks.HookResponse, err error) {
-	ctx := context.Background()
-
-	if g.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, g.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := hooks.InvocationContext(hookReq, g.Timeout)
+	defer cancel()
 
 	for _, header := range g.ForwardHeaders {
 		value := hookReq.Event.HTTPRequest.Header.Get(header)
