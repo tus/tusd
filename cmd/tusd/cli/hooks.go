@@ -27,7 +27,7 @@ func getHookHandler(config *handler.Config) hooks.HookHandler {
 			MaxRetries:         Flags.HttpHooksRetry,
 			Backoff:            Flags.HttpHooksBackoff,
 			ForwardHeaders:     strings.Split(Flags.HttpHooksForwardHeaders, ","),
-			Timeout:            Flags.HttpHooksTimeout,
+			Timeout:            Flags.HooksTimeout,
 			SizeLimit:          Flags.HttpHooksSizeLimit,
 			InsecureSkipVerify: Flags.HttpHooksInsecureSkipVerify,
 		}
