@@ -217,9 +217,17 @@ Below you can find an annotated, JSON-ish encoded example of a hook response:
             // When the filestore is used, the Path property defines where the uploaded file is saved.
             // The path may be absolute or relative, and point towards a location outside of the directory
             // defined using the `-dir` flag. If it's relative, the path will be resolved relative to `-dir`.
-            "Path": "./upload-e7a036dc-33f4-451f-9520-49032b87e952/presentation.pdf"
+            "Path": "./upload-e7a036dc-33f4-451f-9520-49032b87e952/presentation.pdf",
 
-            // Other storages, such as S3Store, GCSStore, and AzureStore, do not support the Storage
+            // When the S3 storage is used, the Key property defines the key under which the uploaded file is saved.
+            // If the key is not set, it defaults to using the upload ID as the key. In addition, the Bucket property
+            // defines the bucket where the uploaded file is saved. Note that the info and part files will still
+            // be stored in the bucket that the S3 storage has been configured for.
+            // Please consult https://tus.github.io/tusd/storage-backends/aws-s3/#custom-storage-location for more details.
+            "Key": "upload-e7a036dc-33f4-451f-9520-49032b87e952/presentation.pdf",
+            "Bucket": "customer-ABC"
+
+            // Other storages, such as GCSStore, and AzureStore, do not support the Storage
             // property yet.
         }
     },
@@ -235,6 +243,12 @@ Below you can find an annotated, JSON-ish encoded example of a hook response:
 ## Hook Handlers
 
 tusd can transmit hook requests and receive hook responses using various handlers. Currently, it is possible to invoke custom scripts, send HTTP(S) requests, invoke gRPC method, or invoke plugin methods when an event is triggered. Only one of these handlers can be enabled, and it is not possible to combine multiple handlers in the same tusd process.
+
+### Timeouts
+
+To prevent a hanging hook from blocking uploads indefinitely, tusd limits how long a single hook invocation may take, including any retries. By default, the limit is 15 seconds. If a hook does not complete in time, tusd treats it as failed. For the pre-create, pre-finish and pre-terminate hooks, this means that the request is rejected. The limit applies to all hook handlers and can be changed using the `-hooks-timeout` flag, for example `-hooks-timeout 1m`. A value of `0` disables the timeout. The details for each handler are described below.
+
+Hooks are not cancelled when the client's request ends, for example because the client aborted it or because the response has already been sent. This allows hooks, in particular the asynchronous post-* hooks, to complete. Only the timeout limits their duration.
 
 ### File Hooks
 
@@ -269,6 +283,10 @@ When the process exits with the zero exit code, tusd reads the process' stdout a
 
 The process' stderr is redirected to tusd's stderr and can be used for logging from inside the hook.
 
+#### Timeout
+
+If a hook process is still running when the [timeout](#timeouts) is reached, tusd kills it and treats the hook as failed, as if it had exited with a non-zero exit code. If your hook starts long-running work, consider running it in the background with its stdout redirected, so that tusd does not have to wait for it.
+
 An example is available at [github.com/tus/tusd/examples/hooks/file](https://github.com/tus/tusd/tree/main/examples/hooks/file).
 
 ### HTTP(S) Hooks
@@ -297,7 +315,7 @@ When the endpoint responds with a non-2XX status code, tusd interprets this as a
 
 When the endpoint responds with a 2XX status code, tusd reads the response body and parses it as a JSON-encoded hook response. This allows the hook to customize the HTTP response, reject and abort uploads. Note that tusd requires the `Content-Type: application/json` header to be present in all hook responses.
 
-By default, tusd employs a default request timeout of 15s for all HTTP(S) hook to prevent hanging hooks and uploads. In addition, the response content is limited to 5 KiB by default. If you need longer execution time or larger content sizes, you can configure these limits using the `-hooks-http-timeout` and `-hooks-http-size-limit` flags. For detailed information on these flags, run `tusd -help`.
+Hook requests are subject to the [timeout](#timeouts). In addition, the response content is limited to 5 KiB by default. If you need longer execution time or larger content sizes, you can configure these limits using the `-hooks-timeout` and `-hooks-http-size-limit` flags. For detailed information on these flags, run `tusd -help`.
 
 A Python-based example is available at [github.com/tus/tusd/examples/hooks/http](https://github.com/tus/tusd/tree/main/examples/hooks/http).
 
@@ -335,6 +353,10 @@ By default, tusd will retry 3 times based on the gRPC status response or network
 $ tusd -hooks-grpc localhost:8081/ -hooks-grpc-retry 5 -hooks-grpc-backoff 2
 ```
 
+#### Timeout
+
+gRPC calls are subject to the [timeout](#timeouts), which covers all retries.
+
 ### Plugin Hooks
 
 File hooks are an easy way to receive events from tusd, but can induce overhead from frequent sub-process creation. In addition, keeping state between hooks is challenging because the hook process does not persist. HTTP and gRPC hooks can keep state on their respective servers, which have to be managed by an external task manager.
@@ -350,6 +372,8 @@ Assuming that the plugin is compiled into a binary called `hook_handler`, tusd c
 ```bash
 $ tusd -hooks-plugin ./hook_handler
 ```
+
+If the plugin does not handle a hook within the [timeout](#timeouts), tusd stops waiting for it and treats the hook as failed.
 
 ## Common Uses
 

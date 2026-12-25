@@ -4,7 +4,6 @@
 package grpc
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -31,6 +30,10 @@ type GrpcHook struct {
 	ClientTLSCertificateFilePath    string
 	ClientTLSCertificateKeyFilePath string
 	ForwardHeaders                  []string
+	// Timeout is the maximum duration for a single hook invocation, including
+	// all retries. If the timeout is exceeded, the invocation returns an error.
+	// A value of zero disables the timeout.
+	Timeout time.Duration
 }
 
 func (g *GrpcHook) Setup() error {
@@ -88,7 +91,8 @@ func (g *GrpcHook) Setup() error {
 }
 
 func (g *GrpcHook) InvokeHook(hookReq hooks.HookRequest) (hookRes hooks.HookResponse, err error) {
-	ctx := context.Background()
+	ctx, cancel := hooks.InvocationContext(hookReq, g.Timeout)
+	defer cancel()
 
 	for _, header := range g.ForwardHeaders {
 		value := hookReq.Event.HTTPRequest.Header.Get(header)
