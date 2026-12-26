@@ -11,6 +11,7 @@ import (
 
 	"github.com/tus/tusd/v2/internal/grouped_flags"
 	"github.com/tus/tusd/v2/pkg/filestore"
+	tushandler "github.com/tus/tusd/v2/pkg/handler"
 	"github.com/tus/tusd/v2/pkg/hooks"
 )
 
@@ -26,6 +27,7 @@ var Flags struct {
 	DisableDownload                  bool
 	DisableTermination               bool
 	DisableConcatenation             bool
+	MaxConcatenatedUploads           int
 	DisableCors                      bool
 	CorsAllowOrigin                  string
 	CorsAllowCredentials             bool
@@ -143,6 +145,7 @@ func ParseFlags() {
 		f.BoolVar(&Flags.DisableDownload, "disable-download", false, "Disable the download endpoint")
 		f.BoolVar(&Flags.DisableTermination, "disable-termination", false, "Disable the termination endpoint")
 		f.BoolVar(&Flags.DisableConcatenation, "disable-concatenation", false, "Disable support for the concatenation extension")
+		f.IntVar(&Flags.MaxConcatenatedUploads, "max-concatenated-uploads", tushandler.DefaultMaxConcatenatedUploads, "Maximum number of partial uploads that can be concatenated into one final upload")
 		f.Int64Var(&Flags.MaxSize, "max-size", 0, "Maximum size of a single upload in bytes")
 	})
 

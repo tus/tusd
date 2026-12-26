@@ -36,6 +36,10 @@ type Config struct {
 	// DisableConcatenation indicates whether the server will refuse POST requests
 	// for creating uploads that use the concatenation extension.
 	DisableConcatenation bool
+	// MaxConcatenatedUploads defines the maximum number of partial uploads that
+	// can be concatenated into one final upload. If its value is 0 or smaller,
+	// DefaultMaxConcatenatedUploads is used.
+	MaxConcatenatedUploads int
 	// Cors can be used to customize the handling of Cross-Origin Resource Sharing (CORS).
 	// See the CorsConfig struct for more details.
 	// Defaults to DefaultCorsConfig, without GET or DELETE if downloads or termination are disabled.
@@ -140,6 +144,10 @@ type CorsConfig struct {
 	ExposeHeaders string
 }
 
+// DefaultMaxConcatenatedUploads is the default limit for the number of partial
+// uploads that can be concatenated into one final upload.
+const DefaultMaxConcatenatedUploads = 100
+
 // DefaultCorsConfig is the configuration that will be used in none is provided.
 var DefaultCorsConfig = CorsConfig{
 	Disable:          false,
@@ -196,6 +204,10 @@ func (config *Config) validate() error {
 
 	if config.NetworkTimeout <= 0 {
 		config.NetworkTimeout = 60 * time.Second
+	}
+
+	if config.MaxConcatenatedUploads <= 0 {
+		config.MaxConcatenatedUploads = DefaultMaxConcatenatedUploads
 	}
 
 	if config.Cors == nil {
