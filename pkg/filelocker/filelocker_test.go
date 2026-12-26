@@ -176,6 +176,8 @@ func TestFileLocker_IDOutsideOfDirectory(t *testing.T) {
 func assertEmptyDirectory(dir string, a *assert.Assertions) {
 	file, err := os.Open(dir)
 	a.NoError(err)
+	// Windows cannot remove the directory while it is open.
+	defer file.Close()
 	entries, err := file.Readdirnames(0)
 	a.NoError(err)
 	a.Equal(0, len(entries))
