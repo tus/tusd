@@ -356,6 +356,72 @@ func TestConcat(t *testing.T) {
 			}).Run(handler, t)
 		})
 
+		SubTest(t, "CreateWithTooManyPartialUploadsFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+			handler, _ := NewHandler(Config{
+				MaxConcatenatedUploads: 2,
+				BasePath:               "files",
+				StoreComposer:          composer,
+			})
+
+			(&httpTest{
+				Method: "POST",
+				ReqHeader: map[string]string{
+					"Tus-Resumable": "1.0.0",
+					"Upload-Concat": "final;/files/a /files/b /files/c",
+				},
+				Code:    http.StatusBadRequest,
+				ResBody: "ERR_MAX_CONCATENATED_UPLOADS: maximum number of concatenated uploads exceeded\n",
+			}).Run(handler, t)
+		})
+
+		SubTest(t, "CreateWithDuplicatePartialUploadsFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+			handler, _ := NewHandler(Config{
+				BasePath:      "files",
+				StoreComposer: composer,
+			})
+
+			(&httpTest{
+				Method: "POST",
+				ReqHeader: map[string]string{
+					"Tus-Resumable": "1.0.0",
+					"Upload-Concat": "final;http://tus.io/files/a /files/a",
+				},
+				Code:    http.StatusBadRequest,
+				ResBody: "ERR_INVALID_CONCAT: invalid Upload-Concat header\n",
+			}).Run(handler, t)
+		})
+
+		SubTest(t, "CreateWithFinalUploadAsPartialFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			upload := NewMockFullUpload(ctrl)
+
+			gomock.InOrder(
+				store.EXPECT().GetUpload(gomock.Any(), "final").Return(upload, nil),
+				upload.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{
+					ID:      "final",
+					IsFinal: true,
+					Size:    10,
+					Offset:  10,
+				}, nil),
+			)
+
+			handler, _ := NewHandler(Config{
+				BasePath:      "files",
+				StoreComposer: composer,
+			})
+
+			(&httpTest{
+				Method: "POST",
+				ReqHeader: map[string]string{
+					"Tus-Resumable": "1.0.0",
+					"Upload-Concat": "final;/files/final",
+				},
+				Code:    http.StatusBadRequest,
+				ResBody: "ERR_INVALID_CONCAT: invalid Upload-Concat header\n",
+			}).Run(handler, t)
+		})
+
 		SubTest(t, "UploadToFinalFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()

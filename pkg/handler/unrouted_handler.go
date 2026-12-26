@@ -54,6 +54,7 @@ var (
 	ErrNotImplemented                   = NewError("ERR_NOT_IMPLEMENTED", "feature not implemented", http.StatusNotImplemented)
 	ErrUploadNotFinished                = NewError("ERR_UPLOAD_NOT_FINISHED", "one of the partial uploads is not finished", http.StatusBadRequest)
 	ErrInvalidConcat                    = NewError("ERR_INVALID_CONCAT", "invalid Upload-Concat header", http.StatusBadRequest)
+	ErrMaxConcatenatedUploads           = NewError("ERR_MAX_CONCATENATED_UPLOADS", "maximum number of concatenated uploads exceeded", http.StatusBadRequest)
 	ErrConcatenationUnsupported         = NewError("ERR_CONCATENATION_UNSUPPORTED", "Upload-Concat header is not supported by server", http.StatusBadRequest)
 	ErrModifyFinal                      = NewError("ERR_MODIFY_FINAL", "modifying a final upload is not allowed", http.StatusForbidden)
 	ErrUploadLengthAndUploadDeferLength = NewError("ERR_AMBIGUOUS_UPLOAD_LENGTH", "provided both Upload-Length and Upload-Defer-Length", http.StatusBadRequest)
@@ -326,6 +327,22 @@ func (handler *UnroutedHandler) PostFile(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		handler.sendError(c, err)
 		return
+	}
+
+	if isFinal {
+		if len(partialUploadIDs) > handler.config.MaxConcatenatedUploads {
+			handler.sendError(c, ErrMaxConcatenatedUploads)
+			return
+		}
+
+		seen := make(map[string]struct{}, len(partialUploadIDs))
+		for _, id := range partialUploadIDs {
+			if _, exists := seen[id]; exists {
+				handler.sendError(c, ErrInvalidConcat)
+				return
+			}
+			seen[id] = struct{}{}
+		}
 	}
 
 	// If the upload is a final upload created by concatenation multiple partial
@@ -1433,6 +1450,10 @@ func (handler *UnroutedHandler) sizeOfUploads(ctx context.Context, ids []string)
 		info, err := upload.GetInfo(ctx)
 		if err != nil {
 			return nil, 0, err
+		}
+
+		if info.IsFinal {
+			return nil, 0, ErrInvalidConcat
 		}
 
 		if info.SizeIsDeferred || info.Offset != info.Size {

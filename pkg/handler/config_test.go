@@ -31,6 +31,7 @@ func TestConfig(t *testing.T) {
 	a.NotNil(config.Logger)
 	a.NotNil(config.StoreComposer)
 	a.Equal("/files/", config.BasePath)
+	a.Equal(DefaultMaxConcatenatedUploads, config.MaxConcatenatedUploads)
 }
 
 func TestConfigEmptyCore(t *testing.T) {
