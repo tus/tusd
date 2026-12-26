@@ -388,6 +388,39 @@ func TestPatch(t *testing.T) {
 		}).Run(handler, t)
 	})
 
+	// The mock fails the test if the length is declared or the chunk is written.
+	SubTest(t, "DeclareLengthExceededByContentLength", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		upload := NewMockFullUpload(ctrl)
+
+		gomock.InOrder(
+			store.EXPECT().GetUpload(gomock.Any(), "yes").Return(upload, nil),
+			upload.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{
+				ID:             "yes",
+				Offset:         5,
+				SizeIsDeferred: true,
+			}, nil),
+		)
+
+		handler, _ := NewHandler(Config{
+			StoreComposer: composer,
+		})
+
+		(&httpTest{
+			Method: "PATCH",
+			URL:    "yes",
+			ReqHeader: map[string]string{
+				"Tus-Resumable": "1.0.0",
+				"Content-Type":  "application/offset+octet-stream",
+				"Upload-Offset": "5",
+				"Upload-Length": "5",
+			},
+			ReqBody: strings.NewReader("hello"),
+			Code:    http.StatusRequestEntityTooLarge,
+		}).Run(handler, t)
+	})
+
 	SubTest(t, "DeclareLengthAfterFinalChunk", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
