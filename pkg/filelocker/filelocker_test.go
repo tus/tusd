@@ -108,6 +108,34 @@ func TestFileLocker_RequestUnlock(t *testing.T) {
 	assertEmptyDirectory(dir, a)
 }
 
+// TestFileLocker_StaleStopFile ensures that a .stop file, which was meant for a
+// previous holder, does not interrupt the next holder.
+func TestFileLocker_StaleStopFile(t *testing.T) {
+	a := assert.New(t)
+
+	dir := t.TempDir()
+	locker := New(dir)
+	locker.HolderPollInterval = 10 * time.Millisecond
+
+	a.NoError(os.WriteFile(filepath.Join(dir, "one.stop"), nil, 0644))
+
+	released := make(chan struct{})
+	lock, err := locker.NewLock("one")
+	a.NoError(err)
+	a.NoError(lock.Lock(context.Background(), func() {
+		close(released)
+	}))
+
+	select {
+	case <-released:
+		t.Error("holder was interrupted by a stale stop file")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	a.NoError(lock.Unlock())
+	assertEmptyDirectory(dir, a)
+}
+
 func TestFileLocker_DirectoryNotFound(t *testing.T) {
 	a := assert.New(t)
 
