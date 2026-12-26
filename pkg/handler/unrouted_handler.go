@@ -847,6 +847,13 @@ func (handler *UnroutedHandler) PatchFile(w http.ResponseWriter, r *http.Request
 			return
 		}
 
+		// writeChunk checks this as well, but the length must not be saved if the
+		// request is rejected. Otherwise, the upload might appear to be complete.
+		if r.ContentLength > uploadLength-info.Offset {
+			handler.sendError(c, ErrSizeExceeded)
+			return
+		}
+
 		lengthDeclarableUpload := handler.composer.LengthDeferrer.AsLengthDeclarableUpload(upload)
 		if err := lengthDeclarableUpload.DeclareLength(c, uploadLength); err != nil {
 			handler.sendError(c, err)
@@ -902,7 +909,7 @@ func (handler *UnroutedHandler) writeChunk(c *httpContext, resp HTTPResponse, up
 	offset := info.Offset
 
 	// Test if this upload fits into the file's size
-	if !info.SizeIsDeferred && offset+length > info.Size {
+	if !info.SizeIsDeferred && length > info.Size-offset {
 		return resp, ErrSizeExceeded
 	}
 
