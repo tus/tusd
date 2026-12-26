@@ -33,3 +33,9 @@ While locks provide protection against data loss or corruption, we also need to 
 tusd solves this situation by allowing request handler to ask for a lock to be released. When the `HEAD` request is incoming, its request handler will ask the request handler for the open `PATCH` request to cease its operation. The `PATCH` handler will do so by closing the request body, saving all remaining data to the upload storage and then releasing the lock, so it is available for the `HEAD` request handler to be acquired.
 
 This method ensures that upload resources are protected against concurrent requests, while also ensuring that resources are not unnecessarily locked.
+
+## Locks left behind by a crash
+
+If tusd is killed, the file locker leaves `.lock` files behind. A new tusd process frees such a lock when it is needed again, because the PID in the file does not belong to a running process anymore.
+
+In containers, tusd usually has the same PID after every start, so the PID alone does not tell whether a lock is still held. On Linux, tusd therefore also keeps an [flock](https://man7.org/linux/man-pages/man2/flock.2.html) on the `.lock` file. This is only reliable if the upload directory is on a local file system (ext4, XFS, Btrfs, F2FS, ZFS, tmpfs, or overlayfs). On network and shared file systems, such as NFS, SMB, or FUSE, and for `.lock` files from tusd versions without this mechanism, a lock with the same PID is considered held and requests for the upload fail with `ERR_LOCK_TIMEOUT`. In this case, stop all tusd processes that use the directory and delete the `.lock` files before starting them again.
