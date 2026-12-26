@@ -482,6 +482,52 @@ func TestFinishUpload(t *testing.T) {
 	assert.Nil(err)
 }
 
+// TestFinishUploadWithoutChunks ensures that an empty upload results in an empty object,
+// while missing chunks of any other upload are still an error.
+func TestFinishUploadWithoutChunks(t *testing.T) {
+	for _, size := range []int64{0, mockSize} {
+		t.Run(fmt.Sprintf("Size%d", size), func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			assert := assert.New(t)
+			ctx := context.Background()
+
+			service := NewMockGCSAPI(mockCtrl)
+			store := gcsstore.New(mockBucket, service)
+
+			info := mockTusdInfo
+			info.Size = size
+			data, err := json.Marshal(info)
+			assert.Nil(err)
+
+			infoParams := gcsstore.GCSObjectParams{Bucket: mockBucket, ID: mockID + ".info"}
+			objectParams := gcsstore.GCSObjectParams{Bucket: mockBucket, ID: mockID}
+			filterParams := gcsstore.GCSFilterParams{Bucket: mockBucket, Prefix: mockID + "_"}
+
+			expectUploadExists(service, store, mockID)
+			service.EXPECT().FilterObjects(ctx, filterParams).Return([]string{}, nil).Times(2)
+			service.EXPECT().ReadObject(ctx, infoParams).Return(MockReader{bytes.NewReader(data)}, nil)
+			service.EXPECT().GetObjectSize(ctx, objectParams).Return(int64(0), storage.ErrObjectNotExist)
+			if size == 0 {
+				gomock.InOrder(
+					service.EXPECT().WriteObject(ctx, objectParams, bytes.NewReader(nil)).Return(int64(0), nil),
+					service.EXPECT().SetObjectMetadata(ctx, objectParams, map[string]string{"foo": "bar"}).Return(nil),
+				)
+			}
+
+			upload, err := store.GetUpload(ctx, mockID)
+			assert.Nil(err)
+
+			err = upload.FinishUpload(ctx)
+			if size == 0 {
+				assert.Nil(err)
+			} else {
+				assert.ErrorContains(err, "no GCS objects found")
+			}
+		})
+	}
+}
+
 // Upload IDs can share a prefix with other uploads' IDs (e.g. "X" and "X_1",
 // "X.info" or "Xabc"). GetInfo must only count the upload's own chunks and
 // must not pick up other uploads' objects or temporary composition objects.
