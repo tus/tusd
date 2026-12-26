@@ -4,6 +4,8 @@
 // which are stored on disk. Each of them stores the PID of the process which
 // acquired the lock. This allows locks to be automatically freed when a process
 // is unable to release it on its own because the process is not alive anymore.
+// If the PID is the same as the one of the current process, which is common in
+// containers, the lock is only freed on Linux and on local file systems.
 // For more information, consult the documentation for handler.LockerDataStore
 // interface, which is implemented by FileLocker.
 //
@@ -90,6 +92,9 @@ func (locker FileLocker) NewLock(id string) (handler.Lock, error) {
 
 type fileUploadLock struct {
 	file lockfile.Lockfile
+	// owner is kept open while the lock is held to prove that its holder is alive.
+	// It is nil if this is not supported, see markOwner.
+	owner *os.File
 
 	requestReleaseFile   string
 	holderPollInterval   time.Duration
@@ -97,11 +102,12 @@ type fileUploadLock struct {
 	stopHolderPoll       chan struct{}
 }
 
-func (lock fileUploadLock) Lock(ctx context.Context, requestRelease func()) error {
+func (lock *fileUploadLock) Lock(ctx context.Context, requestRelease func()) error {
 	for {
 		err := lock.file.TryLock()
 		if err == nil {
 			// Lock has been aquired, so we are good to go.
+			lock.owner = markOwner(string(lock.file))
 			break
 		}
 		if err == lockfile.ErrNotExist {
@@ -129,6 +135,13 @@ func (lock fileUploadLock) Lock(ctx context.Context, requestRelease func()) erro
 		if err != lockfile.ErrBusy {
 			// If we get something different than ErrBusy, bubble the error up.
 			return err
+		}
+
+		// ErrBusy is also returned if the lock was left behind by a previous process
+		// with the same PID as ours.
+		if owner := recoverLock(string(lock.file)); owner != nil {
+			lock.owner = owner
+			break
 		}
 
 		// If we are here, the lock is already held by another entity.
@@ -170,11 +183,19 @@ func (lock fileUploadLock) Lock(ctx context.Context, requestRelease func()) erro
 	return nil
 }
 
-func (lock fileUploadLock) Unlock() error {
+func (lock *fileUploadLock) Unlock() error {
 	// Stop polling if we should unlock
 	close(lock.stopHolderPoll)
 
+	owner := lock.owner
+	lock.owner = nil
 	err := lock.file.Unlock()
+
+	// This must happen after the lock file is removed. Otherwise, somebody else could
+	// recover the lock before we remove it.
+	if owner != nil {
+		owner.Close()
+	}
 
 	// A "no such file or directory" will be returned if no lockfile was found.
 	// Since this means that the file has never been locked, we drop the error
