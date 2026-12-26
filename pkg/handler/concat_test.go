@@ -145,9 +145,10 @@ func TestConcat(t *testing.T) {
 			)
 
 			handler, _ := NewHandler(Config{
-				BasePath:              "files",
-				StoreComposer:         composer,
-				NotifyCompleteUploads: true,
+				BasePath:               "files",
+				StoreComposer:          composer,
+				MaxConcatenatedUploads: 2,
+				NotifyCompleteUploads:  true,
 				PreFinishResponseCallback: func(hook HookEvent) (HTTPResponse, error) {
 					a.Equal("foo", hook.Upload.ID)
 					return HTTPResponse{
