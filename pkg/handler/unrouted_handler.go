@@ -465,10 +465,11 @@ func (handler *UnroutedHandler) PostFile(w http.ResponseWriter, r *http.Request)
 			handler.sendError(c, err)
 			return
 		}
-	} else if !sizeIsDeferred && size == 0 {
+	} else if !isFinal && !sizeIsDeferred && size == 0 {
 		// Directly finish the upload if the upload is empty (i.e. has a size of 0).
 		// This statement is in an else-if block to avoid causing duplicate calls
 		// to finishUploadIfComplete if an upload is empty and contains a chunk.
+		// Final uploads have already been finished by the concatenation above.
 		resp, err = handler.finishUploadIfComplete(c, resp, upload, info)
 		if err != nil {
 			handler.sendError(c, err)
