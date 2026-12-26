@@ -1,22 +1,27 @@
 package filelocker
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/tus/lockfile"
 )
 
-// The PID in a lock file does not tell whether its holder is still alive if the
-// PID is our own. In containers, tusd usually has the same PID after every start,
-// so the lock might have been left behind by a killed predecessor. But it might
-// also be held by a tusd process in another container that shares the directory.
+// The PID in a lock file does not reliably tell whether its holder is still alive.
+// In containers, tusd usually has the same PID after every start, so our own PID
+// might belong to a killed predecessor. And the PID of a live tusd process in another
+// container that shares the directory might not exist in ours.
 //
-// To tell these cases apart, the holder keeps an flock on the lock file, which
-// the kernel releases when the process dies, and then adds a marker line saying
-// so. A lock file without this marker (e.g. from an older tusd version) proves
-// nothing and is considered held. Older versions only read the first line.
+// Therefore, the holder keeps an flock on the lock file, which the kernel releases
+// when the process dies, and a marker line in the file says so. For a lock file
+// without this marker (e.g. from an older tusd version), only the PID is considered.
+// Older versions only read the first line.
 
 // localFilesystems contains the types of file systems that are only used by one
 // kernel at a time, so that an flock is seen by everybody who can access the file.
@@ -38,104 +43,201 @@ var localFilesystems = map[string]bool{
 // or an empty string if an flock is not reliable on its file system. It includes
 // the file system, so that a holder and an acquirer who access the directory
 // through different ones do not trust each other's flock.
-func ownerMarker(file *os.File) string {
-	fsType := filesystemType(file)
+func ownerMarker(fsType string) string {
 	if !localFilesystems[fsType] {
 		return ""
 	}
 	return "flock " + fsType + "\n"
 }
 
-// filesystemType returns the type of the mount that the file was opened through, or
-// an empty string if it is unknown. The type from statfs(2) is not sufficient, because
-// a shared file system can report the type of the file system on its server.
+// filesystemType returns the type of the mount that contains the directory, or an empty
+// string if it is unknown. The type from statfs(2) is not sufficient, because a shared file
+// system can report the type of the file system on its server.
 // See proc_pid_fdinfo(5) and proc_pid_mountinfo(5) for the formats.
-func filesystemType(file *os.File) string {
-	fdinfo, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", file.Fd()))
+func filesystemType(path string) (string, error) {
+	// Unlike for a normal open, we do not need the permission to read the directory.
+	dir, err := os.OpenFile(path, oPath, 0)
 	if err != nil {
-		return ""
+		return "", err
+	}
+	defer dir.Close()
+
+	fdinfo, err := readProc(fmt.Sprintf("/proc/self/fdinfo/%d", dir.Fd()))
+	if err != nil {
+		return "", err
 	}
 	_, rest, _ := strings.Cut(string(fdinfo), "mnt_id:")
 	mountID, _, _ := strings.Cut(strings.TrimSpace(rest), "\n")
 	if mountID == "" {
-		return ""
+		return "", nil
 	}
 
-	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	mountinfo, err := readProc("/proc/self/mountinfo")
 	if err != nil {
-		return ""
+		return "", err
 	}
-	for _, line := range strings.Split(string(mountinfo), "\n") {
-		if strings.HasPrefix(line, mountID+" ") {
-			_, source, _ := strings.Cut(line, " - ")
-			fsType, _, _ := strings.Cut(source, " ")
-			return fsType
+	_, mount, _ := strings.Cut("\n"+string(mountinfo), "\n"+mountID+" ")
+	mount, _, _ = strings.Cut(mount, "\n")
+	_, source, _ := strings.Cut(mount, " - ")
+	fsType, _, _ := strings.Cut(source, " ")
+	return fsType, nil
+}
+
+// oPath is O_PATH from open(2), which the syscall package does not define.
+const oPath = 0x200000
+
+// readProc returns nothing if the file is not available at all. Other errors can be
+// temporary, e.g. too many open files, and must not weaken a lock.
+func readProc(path string) ([]byte, error) {
+	content, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+		return nil, nil
+	}
+	return content, err
+}
+
+// tryLock tries to acquire the lock file at path. It returns lockfile.ErrBusy if it is
+// held and lockfile.ErrNotExist if another attempt might succeed right away. The
+// returned file has to be closed once the lock file is removed. It is nil if flocks are
+// not reliable here, in which case only the PID protects the lock.
+func tryLock(path string) (*os.File, error) {
+	fsType, err := filesystemType(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	if fsType != "" && !localFilesystems[fsType] {
+		return nil, tryLockByPID(path)
+	}
+
+	marker := ownerMarker(fsType)
+	for {
+		file, err := createLock(path, marker)
+		if !errors.Is(err, fs.ErrExist) {
+			return file, err
+		}
+		if err := removeStaleLock(path, marker); err != nil {
+			return nil, err
 		}
 	}
-	return ""
 }
 
-// markOwner must be called after acquiring the lock. The returned file has to be
-// closed once the lock file is removed. It is nil if the lock cannot be marked, in
-// which case the lock is still valid, but cannot be recovered by recoverLock.
-func markOwner(path string) *os.File {
-	return openOwned(path, func(file *os.File) bool {
-		marker := ownerMarker(file)
-		if marker == "" || !hasContent(file, pidLine()) || !flock(file, path) {
-			return false
-		}
-		// Keep the flock even if this fails, because the marker might have been
-		// written nonetheless. If it is incomplete, nobody recovers the lock.
-		_, _ = file.WriteString(marker)
-		return true
-	})
-}
-
-// recoverLock takes over a lock with our own PID if its holder is certainly dead.
-// It returns nil if the lock is or might be held. Otherwise, the lock is acquired
-// and the returned file must be treated like the one from markOwner.
-func recoverLock(path string) *os.File {
-	return openOwned(path, func(file *os.File) bool {
-		marker := ownerMarker(file)
-		// The marker is checked before trying the flock, so we never get in the way
-		// of a holder that is about to call markOwner.
-		return marker != "" && hasContent(file, pidLine()+marker) && flock(file, path)
-	})
-}
-
-func openOwned(path string, claim func(file *os.File) bool) *os.File {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
-	if err != nil {
-		return nil
+// tryLockByPID leaves marked locks alone, because their holder accesses the directory
+// through another file system, so its PID might only exist in its container.
+//
+// TryLock can still remove a lock that somebody else acquires at the same moment, whether it
+// is marked or not. This has always been the case here and cannot be solved without a
+// reliable flock.
+func tryLockByPID(path string) error {
+	content, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	if !claim(file) {
+	if _, marker, _ := strings.Cut(string(content), "\n"); marker != "" {
+		return lockfile.ErrBusy
+	}
+	return lockfile.Lockfile(path).TryLock()
+}
+
+// createLock creates the lock file at path, unless it exists already. The file has its
+// content and, if possible, its flock from the moment it is visible to others.
+func createLock(path string, marker string) (*os.File, error) {
+	file, err := os.CreateTemp(filepath.Dir(path), ".tusd-lock-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(file.Name())
+
+	if marker != "" {
+		err = flock(file)
+		if errors.Is(err, errors.ErrUnsupported) {
+			marker, err = "", nil
+		}
+	}
+	if err == nil {
+		_, err = fmt.Fprintf(file, "%d\n%s", os.Getpid(), marker)
+	}
+	if err == nil {
+		err = os.Link(file.Name(), path)
+	}
+	if err != nil || marker == "" {
 		file.Close()
-		return nil
+		return nil, err
 	}
-	return file
+	return file, nil
 }
 
-// flock tries to lock the file and ensures that it is still the one at path. Holders
-// remove the lock file before releasing the flock, so if it is still there, it has
-// not been released in the meantime.
-func flock(file *os.File, path string) bool {
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return false
+// removeStaleLock removes the lock file at path if its holder is dead. Otherwise, it
+// returns the same errors as tryLock.
+//
+// Only the owner of the flock may remove the file, even if the PID decides whether the
+// holder is dead. Without this rule, somebody who saw a stale file could remove the lock
+// that somebody else has acquired in the meantime. This can only still happen if flocks
+// do not work at all.
+func removeStaleLock(path string, ownMarker string) error {
+	// If the file system is unknown, it might be NFS, where an exclusive flock needs a file
+	// that is open for writing.
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrPermission) {
+		file, err = os.Open(path)
+	}
+	if err != nil {
+		return retryIfNotExist(err)
+	}
+	defer file.Close()
+
+	flockErr := flock(file)
+	if errors.Is(flockErr, syscall.EWOULDBLOCK) {
+		return lockfile.ErrBusy
+	}
+	if flockErr != nil && !errors.Is(flockErr, errors.ErrUnsupported) {
+		return flockErr
 	}
 
+	content, err := io.ReadAll(file)
+	if err != nil {
+		return err
+	}
+	_, marker, _ := strings.Cut(string(content), "\n")
+	if marker == "" {
+		// The holder has no flock, so we have to rely on the PID.
+		_, err := lockfile.Lockfile(path).GetOwner()
+		if err == nil {
+			return lockfile.ErrBusy
+		}
+		if err != lockfile.ErrDeadOwner && err != lockfile.ErrInvalidPid {
+			return retryIfNotExist(err)
+		}
+	} else if flockErr != nil || marker != ownMarker {
+		// We might not see the holder's flock, and its PID might only exist in its
+		// container.
+		return lockfile.ErrBusy
+	}
+
+	// Holders remove the lock file before releasing the flock, so if it is still there, it
+	// has not been released or replaced in the meantime. Holders without an flock can release
+	// it at any time, so this has to be the last check.
 	opened, err := file.Stat()
 	if err != nil {
-		return false
+		return err
 	}
 	current, err := os.Lstat(path)
-	return err == nil && os.SameFile(opened, current)
+	if err != nil {
+		return retryIfNotExist(err)
+	}
+	if !os.SameFile(opened, current) {
+		return lockfile.ErrNotExist
+	}
+
+	return retryIfNotExist(os.Remove(path))
 }
 
-func hasContent(file *os.File, expected string) bool {
-	content, err := io.ReadAll(io.NewSectionReader(file, 0, int64(len(expected))+1))
-	return err == nil && string(content) == expected
+func retryIfNotExist(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return lockfile.ErrNotExist
+	}
+	return err
 }
 
-func pidLine() string {
-	return fmt.Sprintf("%d\n", os.Getpid())
+func flock(file *os.File) error {
+	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 }

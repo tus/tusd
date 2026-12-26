@@ -2,12 +2,15 @@
 
 package filelocker
 
-import "os"
+import (
+	"os"
 
-// Locks with our own PID are only recovered on Linux, where containers cause
-// processes to have the same PID after every start. Elsewhere, they are always
-// considered held. See owner_linux.go for details.
+	"github.com/tus/lockfile"
+)
 
-func markOwner(path string) *os.File { return nil }
-
-func recoverLock(path string) *os.File { return nil }
+// tryLock only relies on the PID in the lock file, so a lock with our own PID is always
+// considered held. On Linux, where containers cause processes to have the same PID after
+// every start, an flock is used in addition. See owner_linux.go for details.
+func tryLock(path string) (*os.File, error) {
+	return nil, lockfile.Lockfile(path).TryLock()
+}

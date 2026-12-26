@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/tus/lockfile"
 	"github.com/tus/tusd/v2/pkg/handler"
 )
 
@@ -30,7 +32,7 @@ func heldLockContent(t *testing.T, locker FileLocker) []byte {
 	return content
 }
 
-func tryLock(t *testing.T, locker FileLocker, id string) (handler.Lock, error) {
+func lockWithTimeout(t *testing.T, locker FileLocker, id string) (handler.Lock, error) {
 	t.Helper()
 
 	lock, err := locker.NewLock(id)
@@ -44,27 +46,59 @@ func tryLock(t *testing.T, locker FileLocker, id string) (handler.Lock, error) {
 func skipWithoutLocalFilesystem(t *testing.T, dir string) {
 	t.Helper()
 
-	file, err := os.Open(dir)
+	fsType, err := filesystemType(dir)
 	assert.NoError(t, err)
-	defer file.Close()
-	if ownerMarker(file) == "" {
+	if ownerMarker(fsType) == "" {
 		t.Skip("temporary directory is not on a known local file system")
 	}
 }
 
 func TestFilesystemType(t *testing.T) {
 	for path, expected := range map[string]string{
-		"/proc/self/mountinfo": "proc",
-		"/sys/kernel":          "sysfs",
+		"/proc":       "proc",
+		"/sys/kernel": "sysfs",
 	} {
-		file, err := os.Open(path)
-		if err != nil {
-			t.Skip(err)
+		fsType, err := filesystemType(path)
+		if err != nil || fsType == "" {
+			t.Skipf("no file system type for %s: %v", path, err)
 		}
-		assert.Equal(t, expected, filesystemType(file))
-		assert.Empty(t, ownerMarker(file))
-		assert.NoError(t, file.Close())
+		assert.Equal(t, expected, fsType)
+		assert.Empty(t, ownerMarker(fsType))
 	}
+}
+
+// If the file system is not known because of a temporary problem, the lock must not be
+// acquired with less protection.
+func TestTryLock_TooManyOpenFiles(t *testing.T) {
+	dir := t.TempDir()
+	skipWithoutLocalFilesystem(t, dir)
+
+	var limit, low syscall.Rlimit
+	assert.NoError(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
+	low.Max = limit.Max
+	probe, err := os.Open(dir)
+	assert.NoError(t, err)
+	// Only one more file can be opened, which is the directory.
+	low.Cur = uint64(probe.Fd()) + 2
+	defer probe.Close()
+	assert.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low))
+	_, lockErr := tryLock(filepath.Join(dir, "one.lock"))
+	assert.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
+
+	assert.ErrorIs(t, lockErr, syscall.EMFILE)
+	assert.NoFileExists(t, filepath.Join(dir, "one.lock"))
+}
+
+func TestTryLock_UnreadableDirectory(t *testing.T) {
+	dir := t.TempDir()
+	skipWithoutLocalFilesystem(t, dir)
+	assert.NoError(t, os.Chmod(dir, 0o300))
+	defer os.Chmod(dir, 0o700)
+
+	owner, err := tryLock(filepath.Join(dir, "one.lock"))
+	assert.NoError(t, err)
+	assert.NotNil(t, owner)
+	owner.Close()
 }
 
 func TestFileLocker_RecoverAfterRestartWithSamePID(t *testing.T) {
@@ -75,13 +109,13 @@ func TestFileLocker_RecoverAfterRestartWithSamePID(t *testing.T) {
 	path := filepath.Join(locker.Path, "one.lock")
 	a.NoError(os.WriteFile(path, heldLockContent(t, locker), 0600))
 
-	lock, err := tryLock(t, locker, "one")
+	lock, err := lockWithTimeout(t, locker, "one")
 	if !a.NoError(err) {
 		return
 	}
 
 	// The recovered lock must be exclusive as well.
-	_, err = tryLock(t, locker, "one")
+	_, err = lockWithTimeout(t, locker, "one")
 	a.Equal(handler.ErrLockTimeout, err)
 
 	a.NoError(lock.Unlock())
@@ -108,7 +142,7 @@ func TestFileLocker_KeepUnprovenLock(t *testing.T) {
 			path := filepath.Join(locker.Path, "one.lock")
 			a.NoError(os.WriteFile(path, []byte(content), 0600))
 
-			_, err := tryLock(t, locker, "one")
+			_, err := lockWithTimeout(t, locker, "one")
 			a.Equal(handler.ErrLockTimeout, err)
 
 			after, err := os.ReadFile(path)
@@ -125,7 +159,7 @@ func TestFileLocker_LockTwice(t *testing.T) {
 	locker := New(t.TempDir())
 	skipWithoutLocalFilesystem(t, locker.Path)
 
-	lock, err := tryLock(t, locker, "one")
+	lock, err := lockWithTimeout(t, locker, "one")
 	a.NoError(err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -154,7 +188,7 @@ func TestFileLocker_RecoverOnlyOnce(t *testing.T) {
 			results := make(chan error, lockers)
 			for range lockers {
 				go func() {
-					lock, err := tryLock(t, locker, id)
+					lock, err := lockWithTimeout(t, locker, id)
 					if err == nil {
 						// Hold the lock until all lockers are done.
 						t.Cleanup(func() { a.NoError(lock.Unlock()) })
@@ -174,4 +208,52 @@ func TestFileLocker_RecoverOnlyOnce(t *testing.T) {
 			a.Equal(1, acquired)
 		})
 	}
+}
+
+// TestFileLocker_KeepUnverifiableLock ensures that a marked lock is kept if its flock was
+// taken through another file system, even if its PID does not exist here. Without a
+// marker, only the PID counts.
+func TestFileLocker_KeepUnverifiableLock(t *testing.T) {
+	dir := t.TempDir()
+	skipWithoutLocalFilesystem(t, dir)
+	path := filepath.Join(dir, "one.lock")
+
+	assert.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "%d\nflock other\n", deadPID(t)), 0600))
+	_, err := tryLock(path)
+	assert.Equal(t, lockfile.ErrBusy, err)
+
+	assert.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "%d\n", deadPID(t)), 0600))
+	file, err := tryLock(path)
+	assert.NoError(t, err)
+	assert.NoError(t, file.Close())
+}
+
+// TestTryLockByPID ensures the same for network file systems, where we have no flock.
+func TestTryLockByPID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "one.lock")
+
+	assert.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "%d\nflock ext4\n", deadPID(t)), 0600))
+	assert.Equal(t, lockfile.ErrBusy, tryLockByPID(path))
+
+	assert.NoError(t, os.WriteFile(path, fmt.Appendf(nil, "%d\n", deadPID(t)), 0600))
+	assert.NoError(t, tryLockByPID(path))
+
+	// We cannot tell whether this one is marked.
+	assert.NoError(t, os.Remove(path))
+	assert.NoError(t, os.Mkdir(path, 0700))
+	assert.ErrorIs(t, tryLockByPID(path), syscall.EISDIR)
+}
+
+// Our own permissions on the lock file do not matter, only those on the directory.
+func TestFileLocker_RecoverReadOnlyLock(t *testing.T) {
+	a := assert.New(t)
+	dir := t.TempDir()
+	skipWithoutLocalFilesystem(t, dir)
+
+	locker := New(dir)
+	a.NoError(os.WriteFile(filepath.Join(dir, "one.lock"), heldLockContent(t, locker), 0o400))
+
+	lock, err := lockWithTimeout(t, locker, "one")
+	a.NoError(err)
+	a.NoError(lock.Unlock())
 }
