@@ -426,6 +426,46 @@ func TestPatch(t *testing.T) {
 		}).Run(handler, t)
 	})
 
+	// Real requests have a body even if it is empty, so stores are asked to write nothing.
+	SubTest(t, "DeclareLengthWithEmptyBody", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		upload := NewMockFullUpload(ctrl)
+
+		gomock.InOrder(
+			store.EXPECT().GetUpload(gomock.Any(), "yes").Return(upload, nil),
+			upload.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{
+				ID:             "yes",
+				Offset:         20,
+				Size:           0,
+				SizeIsDeferred: true,
+			}, nil),
+			store.EXPECT().AsLengthDeclarableUpload(upload).Return(upload),
+			upload.EXPECT().DeclareLength(gomock.Any(), int64(20)),
+			upload.EXPECT().WriteChunk(gomock.Any(), int64(20), NewReaderMatcher("")).Return(int64(0), nil),
+			upload.EXPECT().FinishUpload(gomock.Any()),
+		)
+
+		handler, _ := NewHandler(Config{
+			StoreComposer: composer,
+			MaxSize:       20,
+		})
+
+		(&httpTest{
+			Method: "PATCH",
+			URL:    "yes",
+			ReqHeader: map[string]string{
+				"Tus-Resumable": "1.0.0",
+				"Content-Type":  "application/offset+octet-stream",
+				"Upload-Offset": "20",
+				"Upload-Length": "20",
+			},
+			ReqBody:   http.NoBody,
+			Code:      http.StatusNoContent,
+			ResHeader: map[string]string{},
+		}).Run(handler, t)
+	})
+
 	SubTest(t, "DeclareLengthOnNonFinalChunk", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
