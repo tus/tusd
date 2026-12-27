@@ -1317,9 +1317,11 @@ func (handler *UnroutedHandler) sendError(c *httpContext, err error) {
 	}
 
 	// If we are sending the response for a HEAD request, ensure that we are not including
-	// any response body.
+	// any response body and that the response is not cached, just like successful ones.
+	// The header is not set in detailedErr, since its map is shared between requests.
 	if r.Method == "HEAD" {
 		detailedErr.HTTPResponse.Body = ""
+		c.res.Header().Set("Cache-Control", "no-store")
 	}
 
 	handler.sendResp(c, detailedErr.HTTPResponse)

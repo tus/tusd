@@ -75,13 +75,41 @@ func TestHead(t *testing.T) {
 			ReqHeader: map[string]string{
 				"Tus-Resumable": "1.0.0",
 			},
-			Code:      http.StatusNotFound,
-			ResHeader: map[string]string{},
+			Code: http.StatusNotFound,
+			ResHeader: map[string]string{
+				"Cache-Control": "no-store",
+			},
 		}).Run(handler, t)
 
 		if res.Body.String() != "" {
 			t.Errorf("Expected empty body for failed HEAD request")
 		}
+
+		// The error is shared between requests, so it must not be modified.
+		if _, ok := ErrNotFound.HTTPResponse.Header["Cache-Control"]; ok {
+			t.Errorf("Expected ErrNotFound to not be modified")
+		}
+	})
+
+	SubTest(t, "UploadGoneFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+		// Data stores can return their own errors, e.g. for expired uploads.
+		store.EXPECT().GetUpload(gomock.Any(), "expired").Return(nil, NewError("ERR_UPLOAD_EXPIRED", "upload expired", http.StatusGone))
+
+		handler, _ := NewHandler(Config{
+			StoreComposer: composer,
+		})
+
+		(&httpTest{
+			Method: "HEAD",
+			URL:    "expired",
+			ReqHeader: map[string]string{
+				"Tus-Resumable": "1.0.0",
+			},
+			Code: http.StatusGone,
+			ResHeader: map[string]string{
+				"Cache-Control": "no-store",
+			},
+		}).Run(handler, t)
 	})
 
 	SubTest(t, "InvalidVersionFail", func(t *testing.T, _ *MockFullDataStore, composer *StoreComposer) {
