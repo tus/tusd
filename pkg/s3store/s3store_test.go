@@ -1743,6 +1743,8 @@ func TestConcatUploadsUsingDownload(t *testing.T) {
 			Bucket: aws.String("bucket"),
 			Key:    aws.String("uploadId"),
 			Body:   bytes.NewReader([]byte("aaabbbbccccc")),
+			// The metadata is covered by TestConcatUploadsUsingDownloadMetadata.
+			Metadata: map[string]string{},
 		})),
 		s3obj.EXPECT().AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
 			Bucket:   aws.String("bucket"),
@@ -1761,6 +1763,8 @@ func TestConcatUploadsUsingDownload(t *testing.T) {
 	uploadC, err := store.GetUpload(context.Background(), "ccc+CCC")
 	assert.Nil(err)
 
+	upload.(*s3Upload).info = &handler.FileInfo{Size: 12}
+
 	// All uploads have a size smaller than the MinPartSize, so the files are downloaded for concatenation.
 	uploadA.(*s3Upload).info = &handler.FileInfo{Size: 3}
 	uploadB.(*s3Upload).info = &handler.FileInfo{Size: 4}
@@ -1775,6 +1779,105 @@ func TestConcatUploadsUsingDownload(t *testing.T) {
 
 	// Wait a short delay until the call to AbortMultipartUpload also occurs.
 	<-time.After(10 * time.Millisecond)
+}
+
+// The final object is created using PutObject instead of the multipart upload
+// from NewUpload, but must have the same metadata and content type.
+func TestConcatUploadsUsingDownloadMetadata(t *testing.T) {
+	testCases := []struct {
+		name        string
+		metaData    handler.MetaData
+		s3Metadata  map[string]string
+		contentType *string
+	}{
+		{
+			name:        "WithFiletype",
+			metaData:    handler.MetaData{"filename": "hello.txt", "filetype": "text/plain"},
+			s3Metadata:  map[string]string{"filename": "hello.txt", "filetype": "text/plain"},
+			contentType: aws.String("text/plain"),
+		},
+		{
+			name:       "WithoutFiletype",
+			metaData:   handler.MetaData{"filename": "hello.txt"},
+			s3Metadata: map[string]string{"filename": "hello.txt"},
+		},
+		{
+			// Characters are only replaced in the metadata, not in the content type.
+			name:        "NonASCII",
+			metaData:    handler.MetaData{"filename": "menü\r\n.txt", "filetype": "text/plain; name=menü"},
+			s3Metadata:  map[string]string{"filename": "men???.txt", "filetype": "text/plain; name=men?"},
+			contentType: aws.String("text/plain; name=menü"),
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			assert := assert.New(t)
+
+			s3obj := NewMockS3API(mockCtrl)
+			store := New("bucket", s3obj)
+			store.MinPartSize = 100
+
+			aborted := make(chan struct{})
+
+			gomock.InOrder(
+				s3obj.EXPECT().CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{
+					Bucket:      aws.String("bucket"),
+					Key:         aws.String("uploadId"),
+					Metadata:    testCase.s3Metadata,
+					ContentType: testCase.contentType,
+				}).Return(&s3.CreateMultipartUploadOutput{
+					UploadId: aws.String("multipartId"),
+				}, nil),
+				// This is the info object.
+				s3obj.EXPECT().PutObject(context.Background(), gomock.Any()).Return(nil, nil),
+				s3obj.EXPECT().GetObject(context.Background(), &s3.GetObjectInput{
+					Bucket: aws.String("bucket"),
+					Key:    aws.String("aaa"),
+				}).Return(&s3.GetObjectOutput{
+					Body: io.NopCloser(bytes.NewReader([]byte("aaa"))),
+				}, nil),
+				s3obj.EXPECT().PutObject(context.Background(), NewPutObjectInputMatcher(&s3.PutObjectInput{
+					Bucket:      aws.String("bucket"),
+					Key:         aws.String("uploadId"),
+					Body:        bytes.NewReader([]byte("aaa")),
+					Metadata:    testCase.s3Metadata,
+					ContentType: testCase.contentType,
+				})),
+				s3obj.EXPECT().AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+					Bucket:   aws.String("bucket"),
+					Key:      aws.String("uploadId"),
+					UploadId: aws.String("multipartId"),
+				}).DoAndReturn(func(context.Context, *s3.AbortMultipartUploadInput, ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+					close(aborted)
+					return nil, nil
+				}),
+			)
+
+			upload, err := store.NewUpload(context.Background(), handler.FileInfo{
+				ID:       "uploadId",
+				Size:     3,
+				MetaData: testCase.metaData,
+			})
+			assert.Nil(err)
+
+			partialUpload, err := store.GetUpload(context.Background(), "aaa+AAA")
+			assert.Nil(err)
+			partialUpload.(*s3Upload).info = &handler.FileInfo{Size: 3}
+
+			err = store.AsConcatableUpload(upload).ConcatUploads(context.Background(), []handler.Upload{partialUpload})
+			assert.Nil(err)
+
+			// AbortMultipartUpload is called asynchronously.
+			select {
+			case <-aborted:
+			case <-time.After(5 * time.Second):
+				t.Error("AbortMultipartUpload was not called")
+			}
+		})
+	}
 }
 
 type s3APIWithTempFileAssertion struct {

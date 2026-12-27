@@ -332,21 +332,15 @@ func (store S3Store) NewUpload(ctx context.Context, info handler.FileInfo) (hand
 		return nil, err
 	}
 
-	// Convert meta data into a map of pointers for AWS Go SDK, sigh.
-	metadata := make(map[string]string, len(info.MetaData))
-	for key, value := range info.MetaData {
-		metadata[key] = nonPrintableRegexp.ReplaceAllString(value, "?")
-	}
+	metadata, contentType := objectMetadata(info)
 
 	// Create the actual multipart upload
 	t := time.Now()
 	multipartUploadInput := &s3.CreateMultipartUploadInput{
-		Bucket:   aws.String(store.Bucket),
-		Key:      store.keyWithPrefix(objectId),
-		Metadata: metadata,
-	}
-	if fileType, found := info.MetaData["filetype"]; found {
-		multipartUploadInput.ContentType = aws.String(fileType)
+		Bucket:      aws.String(store.Bucket),
+		Key:         store.keyWithPrefix(objectId),
+		Metadata:    metadata,
+		ContentType: contentType,
 	}
 	res, err := store.Service.CreateMultipartUpload(ctx, multipartUploadInput)
 	store.observeRequestDuration(t, metricCreateMultipartUpload)
@@ -1006,6 +1000,11 @@ func (upload *s3Upload) ConcatUploads(ctx context.Context, partialUploads []hand
 func (upload *s3Upload) concatUsingDownload(ctx context.Context, partialUploads []handler.Upload) error {
 	store := upload.store
 
+	info, err := upload.GetInfo(ctx)
+	if err != nil {
+		return err
+	}
+
 	// Create a temporary file for holding the concatenated data
 	file, err := os.CreateTemp(store.TemporaryDirectory, "tusd-s3-concat-tmp-")
 	if err != nil {
@@ -1036,11 +1035,15 @@ func (upload *s3Upload) concatUsingDownload(ctx context.Context, partialUploads 
 		return err
 	}
 
-	// Upload the entire file to S3
+	// Upload the entire file to S3. This object replaces the multipart upload
+	// from NewUpload, so it needs the same metadata and content type.
+	metadata, contentType := objectMetadata(info)
 	_, err = store.Service.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(store.Bucket),
-		Key:    store.keyWithPrefix(upload.objectId),
-		Body:   file,
+		Bucket:      aws.String(store.Bucket),
+		Key:         store.keyWithPrefix(upload.objectId),
+		Body:        file,
+		Metadata:    metadata,
+		ContentType: contentType,
 	})
 	if err != nil {
 		return err
@@ -1347,6 +1350,22 @@ func (store S3Store) calcOptimalPartSize(size int64) (optimalPartSize int64, err
 		return optimalPartSize, fmt.Errorf("calcOptimalPartSize: to upload %v bytes optimalPartSize %v must exceed MaxPartSize %v", size, optimalPartSize, store.MaxPartSize)
 	}
 	return optimalPartSize, nil
+}
+
+// objectMetadata returns the metadata and content type for the S3 object that
+// holds the upload's content. The content type is nil if the upload has no
+// filetype in its metadata.
+func objectMetadata(info handler.FileInfo) (metadata map[string]string, contentType *string) {
+	metadata = make(map[string]string, len(info.MetaData))
+	for key, value := range info.MetaData {
+		metadata[key] = nonPrintableRegexp.ReplaceAllString(value, "?")
+	}
+
+	if fileType, found := info.MetaData["filetype"]; found {
+		contentType = aws.String(fileType)
+	}
+
+	return metadata, contentType
 }
 
 func (store S3Store) keyWithPrefix(key string) *string {
