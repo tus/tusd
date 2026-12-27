@@ -43,6 +43,10 @@ func TestOptions(t *testing.T) {
 				"Tus-Resumable": "foo",
 			},
 			Code: http.StatusPreconditionFailed,
+			ResHeader: map[string]string{
+				"Tus-Version":   "1.0.0",
+				"Tus-Resumable": "1.0.0",
+			},
 		}).Run(handler, t)
 	})
 
