@@ -315,6 +315,13 @@ func (upload gcsUpload) FinishUpload(ctx context.Context) error {
 	names = chunkObjects(store.keyWithPrefix(id), names)
 
 	if len(names) == 0 {
+		info, err := upload.GetInfo(ctx)
+		if err != nil {
+			return err
+		}
+		if info.Size == 0 {
+			return upload.finishEmptyUpload(ctx, info)
+		}
 		return fmt.Errorf("no GCS objects found with FilterObjects %+v", filterParams)
 	}
 
@@ -350,6 +357,22 @@ func (upload gcsUpload) FinishUpload(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// finishEmptyUpload creates the final object of an upload without chunks. There is
+// nothing to compose, because WriteChunk is usually not called for empty uploads.
+func (upload gcsUpload) finishEmptyUpload(ctx context.Context, info handler.FileInfo) error {
+	store := upload.store
+	params := GCSObjectParams{
+		Bucket: store.Bucket,
+		ID:     store.keyWithPrefix(upload.id),
+	}
+
+	if _, err := store.Service.WriteObject(ctx, params, bytes.NewReader(nil)); err != nil {
+		return err
+	}
+
+	return store.Service.SetObjectMetadata(ctx, params, info.MetaData)
 }
 
 func (upload gcsUpload) Terminate(ctx context.Context) error {
