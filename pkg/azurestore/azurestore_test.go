@@ -419,6 +419,38 @@ func TestWriteChunk(t *testing.T) {
 	cancel()
 }
 
+// TestWriteChunkEmpty ensures that no block is staged for a request without a body,
+// for example if it only declares the length, because Azure rejects empty blocks.
+func TestWriteChunkEmpty(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	assert := assert.New(t)
+	ctx := context.Background()
+
+	service := NewMockAzService(mockCtrl)
+	store := azurestore.New(service)
+	blockBlob := NewMockAzBlob(mockCtrl)
+	infoBlob := NewMockAzBlob(mockCtrl)
+
+	data, err := json.Marshal(mockTusdInfo)
+	assert.Nil(err)
+
+	// The mock fails the test if blockBlob.Upload is called.
+	gomock.InOrder(
+		service.EXPECT().NewBlob(ctx, mockID+".info").Return(infoBlob, nil),
+		infoBlob.EXPECT().Download(ctx).Return(newReadCloser(data), nil),
+		service.EXPECT().NewBlob(ctx, mockID).Return(blockBlob, nil),
+		blockBlob.EXPECT().GetOffset(ctx).Return(int64(mockSize), nil),
+	)
+
+	upload, err := store.GetUpload(ctx, mockID)
+	assert.Nil(err)
+
+	n, err := upload.WriteChunk(ctx, mockSize, bytes.NewReader(nil))
+	assert.Nil(err)
+	assert.Equal(int64(0), n)
+}
+
 func TestFinishUpload(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()

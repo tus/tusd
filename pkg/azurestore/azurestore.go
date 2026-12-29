@@ -184,6 +184,12 @@ func (upload *AzUpload) WriteChunk(ctx context.Context, offset int64, src io.Rea
 		return 0, err
 	}
 
+	// Azure rejects empty blocks (see StageSentinelBlock), so there is nothing to
+	// stage if the body is empty, e.g. because the request only declares the length.
+	if n == 0 {
+		return 0, file.Close()
+	}
+
 	// Seek to the beginning
 	if _, err := file.Seek(0, 0); err != nil {
 		file.Close()
