@@ -192,6 +192,63 @@ func TestConcat(t *testing.T) {
 			a.Equal("tada", req.Header.Get("X-Custom-Req-Header"))
 		})
 
+		// ConcatUploads already finishes the upload, so an empty final upload must
+		// not be finished a second time because of its size.
+		SubTest(t, "CreateEmpty", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+			a := assert.New(t)
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			uploadA := NewMockFullUpload(ctrl)
+			uploadB := NewMockFullUpload(ctrl)
+			uploadC := NewMockFullUpload(ctrl)
+
+			gomock.InOrder(
+				store.EXPECT().GetUpload(gomock.Any(), "a").Return(uploadA, nil),
+				uploadA.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{IsPartial: true}, nil),
+				store.EXPECT().GetUpload(gomock.Any(), "b").Return(uploadB, nil),
+				uploadB.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{IsPartial: true}, nil),
+				store.EXPECT().NewUpload(gomock.Any(), FileInfo{
+					IsFinal:        true,
+					PartialUploads: []string{"a", "b"},
+					MetaData:       make(map[string]string),
+				}).Return(uploadC, nil),
+				uploadC.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{
+					ID:             "foo",
+					IsFinal:        true,
+					PartialUploads: []string{"a", "b"},
+				}, nil),
+				store.EXPECT().AsConcatableUpload(uploadC).Return(uploadC),
+				uploadC.EXPECT().ConcatUploads(gomock.Any(), []Upload{uploadA, uploadB}).Return(nil),
+			)
+
+			preFinishCalls := 0
+			handler, _ := NewHandler(Config{
+				BasePath:              "files",
+				StoreComposer:         composer,
+				NotifyCompleteUploads: true,
+				PreFinishResponseCallback: func(hook HookEvent) (HTTPResponse, error) {
+					preFinishCalls++
+					return HTTPResponse{}, nil
+				},
+			})
+
+			c := make(chan HookEvent, 2)
+			handler.CompleteUploads = c
+
+			(&httpTest{
+				Method: "POST",
+				ReqHeader: map[string]string{
+					"Tus-Resumable": "1.0.0",
+					"Upload-Concat": "final;/files/a /files/b",
+				},
+				Code: http.StatusCreated,
+			}).Run(handler, t)
+
+			a.Equal(1, preFinishCalls)
+			a.Len(c, 1)
+		})
+
 		SubTest(t, "Status", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
