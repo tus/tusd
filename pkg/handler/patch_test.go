@@ -189,8 +189,13 @@ func TestPatch(t *testing.T) {
 				"Content-Type":  "application/offset+octet-stream",
 				"Upload-Offset": "4",
 			},
-			Code: http.StatusConflict,
+			Code:    http.StatusConflict,
+			ResBody: "ERR_MISMATCHED_OFFSET: mismatched offset\n",
+			ResHeader: map[string]string{
+				"Upload-Offset": "5",
+			},
 		}).Run(handler, t)
+		assert.NotContains(t, ErrMismatchOffset.HTTPResponse.Header, "Upload-Offset")
 	})
 
 	SubTest(t, "ExceedingMaxSizeFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {

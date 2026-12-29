@@ -810,6 +810,7 @@ func (handler *UnroutedHandler) PatchFile(w http.ResponseWriter, r *http.Request
 	}
 
 	if offset != info.Offset {
+		c.res.Header().Set("Upload-Offset", strconv.FormatInt(info.Offset, 10))
 		handler.sendError(c, ErrMismatchOffset)
 		return
 	}
