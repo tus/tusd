@@ -75,13 +75,95 @@ func TestHead(t *testing.T) {
 			ReqHeader: map[string]string{
 				"Tus-Resumable": "1.0.0",
 			},
-			Code:      http.StatusNotFound,
-			ResHeader: map[string]string{},
+			Code: http.StatusNotFound,
+			ResHeader: map[string]string{
+				"Cache-Control": "no-store",
+			},
 		}).Run(handler, t)
 
 		if res.Body.String() != "" {
 			t.Errorf("Expected empty body for failed HEAD request")
 		}
+
+		// The error is shared between requests, so it must not be modified.
+		if _, ok := ErrNotFound.HTTPResponse.Header["Cache-Control"]; ok {
+			t.Errorf("Expected ErrNotFound to not be modified")
+		}
+	})
+
+	SubTest(t, "UploadGoneFail", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+		// Data stores can return their own errors, e.g. for expired uploads.
+		store.EXPECT().GetUpload(gomock.Any(), "expired").Return(nil, NewError("ERR_UPLOAD_EXPIRED", "upload expired", http.StatusGone))
+
+		handler, _ := NewHandler(Config{
+			StoreComposer: composer,
+		})
+
+		(&httpTest{
+			Method: "HEAD",
+			URL:    "expired",
+			ReqHeader: map[string]string{
+				"Tus-Resumable": "1.0.0",
+			},
+			Code: http.StatusGone,
+			ResHeader: map[string]string{
+				"Cache-Control": "no-store",
+			},
+		}).Run(handler, t)
+	})
+
+	SubTest(t, "InvalidVersionFail", func(t *testing.T, _ *MockFullDataStore, composer *StoreComposer) {
+		// The store must not be called, since the request must not be processed.
+		handler, _ := NewHandler(Config{
+			StoreComposer: composer,
+		})
+
+		res := (&httpTest{
+			Method: "HEAD",
+			URL:    "yes",
+			ReqHeader: map[string]string{
+				"Tus-Resumable": "0.0.1",
+			},
+			Code: http.StatusPreconditionFailed,
+			ResHeader: map[string]string{
+				"Tus-Version":   "1.0.0",
+				"Tus-Resumable": "1.0.0",
+				"Upload-Offset": "",
+			},
+		}).Run(handler, t)
+
+		if res.Body.String() != "" {
+			t.Errorf("Expected empty body for failed HEAD request")
+		}
+	})
+
+	SubTest(t, "MissingVersion", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		upload := NewMockFullUpload(ctrl)
+
+		gomock.InOrder(
+			store.EXPECT().GetUpload(gomock.Any(), "yes").Return(upload, nil),
+			upload.EXPECT().GetInfo(gomock.Any()).Return(FileInfo{
+				Offset: 5,
+				Size:   10,
+			}, nil),
+		)
+
+		handler, _ := NewHandler(Config{
+			StoreComposer: composer,
+		})
+
+		// Browsers and download tools do not include the Tus-Resumable header.
+		(&httpTest{
+			Method: "HEAD",
+			URL:    "yes",
+			Code:   http.StatusOK,
+			ResHeader: map[string]string{
+				"Upload-Offset": "5",
+				"Tus-Version":   "",
+			},
+		}).Run(handler, t)
 	})
 
 	SubTest(t, "DeferLengthHeader", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {

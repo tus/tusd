@@ -283,9 +283,14 @@ func (handler *UnroutedHandler) Middleware(h http.Handler) http.Handler {
 		}
 
 		// Test if the version sent by the client is supported
-		// GET and HEAD methods are not checked since a browser may visit this URL and does
-		// not include this header. GET requests are not part of the specification.
-		if r.Method != "GET" && r.Method != "HEAD" && r.Header.Get("Tus-Resumable") != "1.0.0" && isTusV1 {
+		// GET and HEAD requests may omit the version since a browser may visit this URL and does
+		// not include this header. GET requests are not part of the specification, so their
+		// version is not checked at all.
+		version := r.Header.Get("Tus-Resumable")
+		isVersionOptional := r.Method == "HEAD" && version == ""
+		if r.Method != "GET" && !isVersionOptional && version != "1.0.0" && isTusV1 {
+			// Tell the client which versions are supported
+			header.Set("Tus-Version", "1.0.0")
 			handler.sendError(c, ErrUnsupportedVersion)
 			return
 		}
@@ -1313,9 +1318,11 @@ func (handler *UnroutedHandler) sendError(c *httpContext, err error) {
 	}
 
 	// If we are sending the response for a HEAD request, ensure that we are not including
-	// any response body.
+	// any response body and that the response is not cached, just like successful ones.
+	// The header is not set in detailedErr, since its map is shared between requests.
 	if r.Method == "HEAD" {
 		detailedErr.HTTPResponse.Body = ""
+		c.res.Header().Set("Cache-Control", "no-store")
 	}
 
 	handler.sendResp(c, detailedErr.HTTPResponse)
