@@ -84,6 +84,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -301,8 +302,20 @@ type s3Upload struct {
 
 	// parts collects all parts for this upload. It will be nil if info is nil as well.
 	parts []*s3Part
-	// incompletePartSize is the size of an incomplete part object, if one exists. It will be 0 if info is nil as well.
-	incompletePartSize int64
+	// incompletePart describes the incomplete part object, if one exists. It is empty if info is nil as well.
+	incompletePart incompletePart
+}
+
+// incompletePart describes the ".part" object of an upload.
+type incompletePart struct {
+	// size is the number of bytes that are only stored in the ".part" object. It is 0 if
+	// there is no such object, or if it is stale.
+	size int64
+	// number is the number of the multipart part that will contain these bytes. It is 0 if
+	// the object was stored by a version of tusd that did not record it.
+	number int32
+	// stale is true if the object exists, but its bytes are already in the multipart upload.
+	stale bool
 }
 
 // s3Part represents a single part of a S3 multipart upload.
@@ -363,7 +376,7 @@ func (store S3Store) NewUpload(ctx context.Context, info handler.FileInfo) (hand
 		"Key":    *store.keyWithPrefix(objectId),
 	}
 
-	upload := &s3Upload{objectId, multipartId, &store, nil, []*s3Part{}, 0}
+	upload := &s3Upload{objectId: objectId, multipartId: multipartId, store: &store, parts: []*s3Part{}}
 	err = upload.writeInfo(ctx, info)
 	if err != nil {
 		return nil, fmt.Errorf("s3store: unable to create info file:\n%s", err)
@@ -379,7 +392,7 @@ func (store S3Store) GetUpload(ctx context.Context, id string) (handler.Upload, 
 		return nil, handler.ErrNotFound
 	}
 
-	return &s3Upload{objectId, multipartId, &store, nil, []*s3Part{}, 0}, nil
+	return &s3Upload{objectId: objectId, multipartId: multipartId, store: &store, parts: []*s3Part{}}, nil
 }
 
 func (store S3Store) AsTerminatableUpload(upload handler.Upload) handler.TerminatableUpload {
@@ -422,12 +435,12 @@ func (upload *s3Upload) WriteChunk(ctx context.Context, offset int64, src io.Rea
 
 	// Get the total size of the current upload, number of parts to generate next number and whether
 	// an incomplete part exists
-	_, _, incompletePartSize, err := upload.getInternalInfo(ctx)
+	_, _, existingIncompletePart, err := upload.getInternalInfo(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	if incompletePartSize > 0 {
+	if existingIncompletePart.size > 0 {
 		incompletePartFile, err := store.downloadIncompletePartForUpload(ctx, upload.objectId)
 		if err != nil {
 			return 0, err
@@ -437,32 +450,58 @@ func (upload *s3Upload) WriteChunk(ctx context.Context, offset int64, src io.Rea
 		}
 		defer cleanUpTempFile(incompletePartFile)
 
-		if err := store.deleteIncompletePartForUpload(ctx, upload.objectId); err != nil {
-			return 0, err
+		if existingIncompletePart.number == 0 {
+			// Without the number, these bytes would be counted twice if tusd is stopped or
+			// a request fails after they are in a part. Store the object again with the number.
+			existingIncompletePart.number = int32(len(upload.parts) + 1)
+			if err := store.putIncompletePartForUpload(ctx, upload.objectId, incompletePartFile, existingIncompletePart.number); err != nil {
+				return 0, err
+			}
+			if _, err := incompletePartFile.Seek(0, io.SeekStart); err != nil {
+				return 0, err
+			}
 		}
-		// The ".part" object is gone now. Keep the cached size consistent so a
-		// FinishUpload later in this same request (on this same upload object)
-		// does not act on a stale non-zero incompletePartSize. uploadParts below
-		// re-sets it if it parks a new incomplete part.
-		upload.incompletePartSize = 0
+
+		// The client was told that these bytes are stored, so the ".part" object must stay
+		// until uploadParts has stored them again. From then on it is stale, unless
+		// uploadParts overwrites it with a new incomplete part.
+		upload.incompletePart = incompletePart{stale: true}
 
 		// Prepend an incomplete part, if necessary and adapt the offset
 		src = io.MultiReader(incompletePartFile, src)
-		offset = offset - incompletePartSize
+		offset = offset - existingIncompletePart.size
 	}
 
-	bytesUploaded, err := upload.uploadParts(ctx, offset, src)
+	bytesUploaded, err := upload.uploadParts(ctx, offset, src, existingIncompletePart.size)
+
+	if existingIncompletePart.size > 0 && bytesUploaded == 0 {
+		// Nothing was read or a request failed. The bytes may not be in a part, so keep the
+		// ".part" object. If they are in a part, fetchInfo detects that for the next request.
+		upload.incompletePart = existingIncompletePart
+	}
+	// If all bytes are stored now, FinishUpload deletes the stale object after it has completed
+	// the file. The file is then complete even if tusd is killed during the delete.
+	isComplete := !upload.info.SizeIsDeferred && offset+bytesUploaded == upload.info.Size
+	if upload.incompletePart.stale && !isComplete {
+		if deleteErr := store.deleteIncompletePartForUpload(ctx, upload.objectId); deleteErr != nil {
+			err = errors.Join(err, deleteErr)
+		} else {
+			upload.incompletePart = incompletePart{}
+		}
+	}
 
 	// The size of the incomplete part should not be counted, because the
 	// process of the incomplete part should be fully transparent to the user.
-	bytesUploaded = max(bytesUploaded-incompletePartSize, 0)
+	bytesUploaded = max(bytesUploaded-existingIncompletePart.size, 0)
 
 	upload.info.Offset += bytesUploaded
 
 	return bytesUploaded, err
 }
 
-func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Reader) (int64, error) {
+// uploadParts stores src in parts. The first incompletePartSize bytes of src come from the
+// ".part" object.
+func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Reader, incompletePartSize int64) (int64, error) {
 	store := upload.store
 
 	// Get the total size of the current upload and number of parts to generate next number
@@ -477,6 +516,10 @@ func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Re
 	if err != nil {
 		return 0, err
 	}
+
+	// The ".part" object is stale as soon as its part number exists, so all of its bytes must be
+	// in that one part, even if the part size was lowered during the upload.
+	optimalPartSize = max(optimalPartSize, incompletePartSize)
 
 	numParts := len(parts)
 	nextPartNum := int32(numParts + 1)
@@ -543,12 +586,22 @@ func (upload *s3Upload) uploadParts(ctx context.Context, offset int64, src io.Re
 				return nil
 			})
 		} else {
+			// This may overwrite an incomplete part whose bytes are in one of the parts
+			// above, so those must be stored first. An incomplete part is always the last
+			// chunk, so waiting does not hold up other parts.
+			if err := eg.Wait(); err != nil {
+				upload.store.releaseUploadSemaphore()
+				closePart()
+				return 0, err
+			}
+
+			partNumber := nextPartNum
 			eg.Go(func() error {
 				defer upload.store.releaseUploadSemaphore()
 
-				err := store.putIncompletePartForUpload(ctx, upload.objectId, partfile)
+				err := store.putIncompletePartForUpload(ctx, upload.objectId, partfile, partNumber)
 				if err == nil {
-					upload.incompletePartSize = partsize
+					upload.incompletePart = incompletePart{size: partsize, number: partNumber}
 				}
 
 				cerr := closePart()
@@ -637,23 +690,23 @@ func (upload *s3Upload) GetInfo(ctx context.Context) (info handler.FileInfo, err
 	return info, err
 }
 
-func (upload *s3Upload) getInternalInfo(ctx context.Context) (info handler.FileInfo, parts []*s3Part, incompletePartSize int64, err error) {
+func (upload *s3Upload) getInternalInfo(ctx context.Context) (info handler.FileInfo, parts []*s3Part, incomplete incompletePart, err error) {
 	if upload.info != nil {
-		return *upload.info, upload.parts, upload.incompletePartSize, nil
+		return *upload.info, upload.parts, upload.incompletePart, nil
 	}
 
-	info, parts, incompletePartSize, err = upload.fetchInfo(ctx)
+	info, parts, incomplete, err = upload.fetchInfo(ctx)
 	if err != nil {
-		return info, parts, incompletePartSize, err
+		return info, parts, incomplete, err
 	}
 
 	upload.info = &info
 	upload.parts = parts
-	upload.incompletePartSize = incompletePartSize
-	return info, parts, incompletePartSize, nil
+	upload.incompletePart = incomplete
+	return info, parts, incomplete, nil
 }
 
-func (upload s3Upload) fetchInfo(ctx context.Context) (info handler.FileInfo, parts []*s3Part, incompletePartSize int64, err error) {
+func (upload s3Upload) fetchInfo(ctx context.Context) (info handler.FileInfo, parts []*s3Part, incomplete incompletePart, err error) {
 	store := upload.store
 
 	var wg sync.WaitGroup
@@ -663,7 +716,7 @@ func (upload s3Upload) fetchInfo(ctx context.Context) (info handler.FileInfo, pa
 	// group is done.
 	var infoErr error
 	var partsErr error
-	var incompletePartSizeErr error
+	var incompletePartErr error
 
 	go func() {
 		defer wg.Done()
@@ -691,8 +744,8 @@ func (upload s3Upload) fetchInfo(ctx context.Context) (info handler.FileInfo, pa
 	go func() {
 		defer wg.Done()
 
-		// Get size of optional incomplete part file.
-		incompletePartSize, incompletePartSizeErr = store.headIncompletePartForUpload(ctx, upload.objectId)
+		// Get size and part number of optional incomplete part file.
+		incomplete, incompletePartErr = store.headIncompletePartForUpload(ctx, upload.objectId)
 	}()
 
 	wg.Wait()
@@ -728,20 +781,29 @@ func (upload s3Upload) fetchInfo(ctx context.Context) (info handler.FileInfo, pa
 		return
 	}
 
-	if incompletePartSizeErr != nil {
-		err = incompletePartSizeErr
+	if incompletePartErr != nil {
+		err = incompletePartErr
 		return
 	}
 
+	// The ".part" object can be left behind if tusd was killed or a request failed. If the part
+	// with its number exists, that part already contains the bytes, so do not count them twice.
+	// This is only certain if no part before it is missing. A part can be missing if it failed
+	// while a later one succeeded (#1315). As new parts get the number len(parts)+1, the number
+	// may then belong to a part with other bytes, so the ".part" object is counted.
+	if n := int(incomplete.number); n > 0 && n <= len(parts) && parts[n-1].number == incomplete.number {
+		incomplete = incompletePart{stale: true}
+	}
+
 	// The offset is the sum of all part sizes and the size of the incomplete part file.
-	offset := incompletePartSize
+	offset := incomplete.size
 	for _, part := range parts {
 		offset += part.size
 	}
 
 	info.Offset = offset
 
-	return info, parts, incompletePartSize, nil
+	return info, parts, incomplete, nil
 }
 
 func (upload s3Upload) GetReader(ctx context.Context) (io.ReadCloser, error) {
@@ -857,9 +919,17 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 	store := upload.store
 
 	// Get uploaded parts and whether an incomplete part is lingering.
-	info, parts, incompletePartSize, err := upload.getInternalInfo(ctx)
+	info, parts, incomplete, err := upload.getInternalInfo(ctx)
 	if err != nil {
 		return err
+	}
+
+	// The handler calls FinishUpload even if WriteChunk failed. A part that was not stored has
+	// no ETag, and its bytes may only be in the ".part" object.
+	for _, part := range parts {
+		if part.etag == "" {
+			return fmt.Errorf("s3store: cannot finish upload %s: part %d was not stored", upload.objectId, part.number)
+		}
 	}
 
 	// A sub-MinPartSize tail can be parked in a ".part" object instead of a real
@@ -869,7 +939,7 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 	// declared size to decide what to do with it. When there is no incomplete part
 	// (the common case, and the concatenation path, which builds parts without
 	// real sizes), complete with the multipart parts as-is.
-	if incompletePartSize > 0 {
+	if incomplete.size > 0 {
 		var partsSize int64
 		for _, part := range parts {
 			partsSize += part.size
@@ -880,11 +950,9 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 			// The declared size is already covered by the multipart parts, so the
 			// leftover incomplete part is stale (e.g. a completion that was retried
 			// after the part was promoted but before the ".part" object was deleted).
-			// Remove it, but do not promote it again.
-			if err := store.deleteIncompletePartForUpload(ctx, upload.objectId); err != nil {
-				return err
-			}
-		case partsSize+incompletePartSize == info.Size:
+			// Do not promote it again.
+			incomplete = incompletePart{stale: true}
+		case partsSize+incomplete.size == info.Size:
 			// Promote the parked tail into a real final part before completing.
 			incompletePartFile, err := store.downloadIncompletePartForUpload(ctx, upload.objectId)
 			if err != nil {
@@ -909,7 +977,7 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 				Key:        store.keyWithPrefix(upload.objectId),
 				UploadId:   aws.String(upload.multipartId),
 				PartNumber: aws.Int32(partNumber),
-			}, incompletePartFile, incompletePartSize)
+			}, incompletePartFile, incomplete.size)
 			store.observeRequestDuration(t, metricUploadPart)
 			if err != nil {
 				return err
@@ -918,14 +986,11 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 			parts = append(parts, &s3Part{
 				etag:   etag,
 				number: partNumber,
-				size:   incompletePartSize,
+				size:   incomplete.size,
 			})
-
-			if err := store.deleteIncompletePartForUpload(ctx, upload.objectId); err != nil {
-				return err
-			}
+			incomplete = incompletePart{stale: true}
 		default:
-			return fmt.Errorf("s3store: cannot finish upload %s: multipart parts (%d bytes) plus incomplete part (%d bytes) do not match the declared size (%d bytes)", upload.objectId, partsSize, incompletePartSize, info.Size)
+			return fmt.Errorf("s3store: cannot finish upload %s: multipart parts (%d bytes) plus incomplete part (%d bytes) do not match the declared size (%d bytes)", upload.objectId, partsSize, incomplete.size, info.Size)
 		}
 	}
 
@@ -975,8 +1040,16 @@ func (upload s3Upload) FinishUpload(ctx context.Context) error {
 		},
 	})
 	store.observeRequestDuration(t, metricCompleteMultipartUpload)
+	if err != nil {
+		return err
+	}
 
-	return err
+	if incomplete.stale {
+		// The file is complete, so do not fail the upload if this object stays behind.
+		_ = store.deleteIncompletePartForUpload(ctx, upload.objectId)
+	}
+
+	return nil
 }
 
 func (upload *s3Upload) ConcatUploads(ctx context.Context, partialUploads []handler.Upload) error {
@@ -1207,7 +1280,12 @@ func (store S3Store) getIncompletePartForUpload(ctx context.Context, uploadId st
 	return obj, err
 }
 
-func (store S3Store) headIncompletePartForUpload(ctx context.Context, uploadId string) (int64, error) {
+// incompletePartNumberKey is the key in the metadata of the ".part" object for the number of
+// the multipart part that will contain its bytes.
+const incompletePartNumberKey = "part-number"
+
+// headIncompletePartForUpload returns the size and the part number of the incomplete part.
+func (store S3Store) headIncompletePartForUpload(ctx context.Context, uploadId string) (incompletePart, error) {
 	t := time.Now()
 	obj, err := store.Service.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(store.Bucket),
@@ -1219,18 +1297,22 @@ func (store S3Store) headIncompletePartForUpload(ctx context.Context, uploadId s
 		if isAwsError[*types.NoSuchKey](err) || isAwsError[*types.NotFound](err) || isAwsErrorCode(err, "AccessDenied") || isAwsErrorCode(err, "Forbidden") {
 			err = nil
 		}
-		return 0, err
+		return incompletePart{}, err
 	}
 
-	return *obj.ContentLength, nil
+	number, _ := strconv.ParseInt(obj.Metadata[incompletePartNumberKey], 10, 32)
+	return incompletePart{size: *obj.ContentLength, number: int32(number)}, nil
 }
 
-func (store S3Store) putIncompletePartForUpload(ctx context.Context, uploadId string, file io.ReadSeeker) error {
+func (store S3Store) putIncompletePartForUpload(ctx context.Context, uploadId string, file io.ReadSeeker, partNumber int32) error {
 	t := time.Now()
 	_, err := store.Service.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(store.Bucket),
 		Key:    store.metadataKeyWithPrefix(uploadId + ".part"),
 		Body:   file,
+		Metadata: map[string]string{
+			incompletePartNumberKey: strconv.Itoa(int(partNumber)),
+		},
 	})
 	store.observeRequestDuration(t, metricPutPartObject)
 	return err
