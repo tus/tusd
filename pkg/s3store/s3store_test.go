@@ -930,7 +930,7 @@ func TestFinishUploadPromotesIncompletePart(t *testing.T) {
 		Bucket: aws.String("bucket"), Key: aws.String("uploadId.part"),
 	}).Return(nil, &types.NotFound{})
 	s3obj.EXPECT().PutObject(context.Background(), NewPutObjectInputMatcher(&s3.PutObjectInput{
-		Bucket: aws.String("bucket"), Key: aws.String("uploadId.part"), Body: bytes.NewReader([]byte("56")),
+		Bucket: aws.String("bucket"), Key: aws.String("uploadId.part"), Body: bytes.NewReader([]byte("56")), Metadata: map[string]string{"part-number": "2"},
 	})).Return(nil, nil)
 
 	// 4. DeclareLength(6).
@@ -1052,7 +1052,7 @@ func TestFinishUploadPromotesIncompletePartWhenNoRealParts(t *testing.T) {
 		Bucket: aws.String("bucket"), Key: aws.String("uploadId.part"),
 	}).Return(nil, &types.NotFound{})
 	s3obj.EXPECT().PutObject(context.Background(), NewPutObjectInputMatcher(&s3.PutObjectInput{
-		Bucket: aws.String("bucket"), Key: aws.String("uploadId.part"), Body: bytes.NewReader([]byte("56")),
+		Bucket: aws.String("bucket"), Key: aws.String("uploadId.part"), Body: bytes.NewReader([]byte("56")), Metadata: map[string]string{"part-number": "1"},
 	})).Return(nil, nil)
 
 	// 3. DeclareLength(2).
@@ -1244,9 +1244,10 @@ func TestWriteChunk(t *testing.T) {
 		ETag: aws.String("etag-5"),
 	}, nil)
 	s3obj.EXPECT().PutObject(context.Background(), NewPutObjectInputMatcher(&s3.PutObjectInput{
-		Bucket: aws.String("bucket"),
-		Key:    aws.String("uploadId.part"),
-		Body:   bytes.NewReader([]byte("CD")),
+		Bucket:   aws.String("bucket"),
+		Key:      aws.String("uploadId.part"),
+		Body:     bytes.NewReader([]byte("CD")),
+		Metadata: map[string]string{"part-number": "6"},
 	})).Return(nil, nil)
 
 	upload, err := store.GetUpload(context.Background(), "uploadId+multipartId")
@@ -1296,9 +1297,10 @@ func TestWriteChunkWriteIncompletePartBecauseTooSmall(t *testing.T) {
 	}).Return(nil, &types.NoSuchKey{})
 
 	s3obj.EXPECT().PutObject(context.Background(), NewPutObjectInputMatcher(&s3.PutObjectInput{
-		Bucket: aws.String("bucket"),
-		Key:    aws.String("uploadId.part"),
-		Body:   bytes.NewReader([]byte("1234567890")),
+		Bucket:   aws.String("bucket"),
+		Key:      aws.String("uploadId.part"),
+		Body:     bytes.NewReader([]byte("1234567890")),
+		Metadata: map[string]string{"part-number": "3"},
 	})).Return(nil, nil)
 
 	upload, err := store.GetUpload(context.Background(), "uploadId+multipartId")
@@ -1341,6 +1343,7 @@ func TestWriteChunkPrependsIncompletePart(t *testing.T) {
 		Key:    aws.String("uploadId.part"),
 	}).Return(&s3.HeadObjectOutput{
 		ContentLength: aws.Int64(3),
+		Metadata:      map[string]string{"part-number": "1"},
 	}, nil)
 	s3obj.EXPECT().GetObject(context.Background(), &s3.GetObjectInput{
 		Bucket: aws.String("bucket"),
@@ -1349,11 +1352,6 @@ func TestWriteChunkPrependsIncompletePart(t *testing.T) {
 		ContentLength: aws.Int64(3),
 		Body:          io.NopCloser(bytes.NewReader([]byte("123"))),
 	}, nil)
-	s3obj.EXPECT().DeleteObject(context.Background(), &s3.DeleteObjectInput{
-		Bucket: aws.String(store.Bucket),
-		Key:    aws.String("uploadId.part"),
-	}).Return(&s3.DeleteObjectOutput{}, nil)
-
 	s3obj.EXPECT().UploadPart(context.Background(), NewUploadPartInputMatcher(&s3.UploadPartInput{
 		Bucket:     aws.String("bucket"),
 		Key:        aws.String("uploadId"),
@@ -1373,12 +1371,33 @@ func TestWriteChunkPrependsIncompletePart(t *testing.T) {
 		ETag: aws.String("etag-2"),
 	}, nil)
 
+	// The incomplete part is only removed after the upload is finished.
+	gomock.InOrder(
+		s3obj.EXPECT().CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{
+			Bucket:   aws.String("bucket"),
+			Key:      aws.String("uploadId"),
+			UploadId: aws.String("multipartId"),
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{
+					{ETag: aws.String("etag-1"), PartNumber: aws.Int32(1)},
+					{ETag: aws.String("etag-2"), PartNumber: aws.Int32(2)},
+				},
+			},
+		}).Return(nil, nil),
+		s3obj.EXPECT().DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket: aws.String(store.Bucket),
+			Key:    aws.String("uploadId.part"),
+		}).Return(&s3.DeleteObjectOutput{}, nil),
+	)
+
 	upload, err := store.GetUpload(context.Background(), "uploadId+multipartId")
 	assert.Nil(err)
 
 	bytesRead, err := upload.WriteChunk(context.Background(), 3, bytes.NewReader([]byte("45")))
 	assert.Nil(err)
 	assert.Equal(int64(2), bytesRead)
+
+	assert.Nil(upload.FinishUpload(context.Background()))
 }
 
 func TestWriteChunkPrependsIncompletePartAndWritesANewIncompletePart(t *testing.T) {
@@ -1411,6 +1430,7 @@ func TestWriteChunkPrependsIncompletePartAndWritesANewIncompletePart(t *testing.
 		Key:    aws.String("uploadId.part"),
 	}).Return(&s3.HeadObjectOutput{
 		ContentLength: aws.Int64(3),
+		Metadata:      map[string]string{"part-number": "1"},
 	}, nil)
 	s3obj.EXPECT().GetObject(context.Background(), &s3.GetObjectInput{
 		Bucket: aws.String("bucket"),
@@ -1419,11 +1439,6 @@ func TestWriteChunkPrependsIncompletePartAndWritesANewIncompletePart(t *testing.
 		ContentLength: aws.Int64(3),
 		Body:          io.NopCloser(bytes.NewReader([]byte("123"))),
 	}, nil)
-	s3obj.EXPECT().DeleteObject(context.Background(), &s3.DeleteObjectInput{
-		Bucket: aws.String(store.Bucket),
-		Key:    aws.String("uploadId.part"),
-	}).Return(&s3.DeleteObjectOutput{}, nil)
-
 	s3obj.EXPECT().UploadPart(context.Background(), NewUploadPartInputMatcher(&s3.UploadPartInput{
 		Bucket:     aws.String("bucket"),
 		Key:        aws.String("uploadId"),
@@ -1433,10 +1448,12 @@ func TestWriteChunkPrependsIncompletePartAndWritesANewIncompletePart(t *testing.
 	})).Return(&s3.UploadPartOutput{
 		ETag: aws.String("etag-1"),
 	}, nil)
+	// The previous incomplete part is overwritten, not deleted.
 	s3obj.EXPECT().PutObject(context.Background(), NewPutObjectInputMatcher(&s3.PutObjectInput{
-		Bucket: aws.String("bucket"),
-		Key:    aws.String("uploadId.part"),
-		Body:   bytes.NewReader([]byte("5")),
+		Bucket:   aws.String("bucket"),
+		Key:      aws.String("uploadId.part"),
+		Body:     bytes.NewReader([]byte("5")),
+		Metadata: map[string]string{"part-number": "2"},
 	})).Return(nil, nil)
 
 	upload, err := store.GetUpload(context.Background(), "uploadId+multipartId")
