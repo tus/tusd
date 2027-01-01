@@ -146,6 +146,67 @@ func TestCORS(t *testing.T) {
 		}).Run(handler, t)
 	})
 
+	SubTest(t, "MatchEntireOrigin", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
+		tests := []struct {
+			pattern string
+			origin  string
+			allowed bool
+		}{
+			// Unanchored expressions only match the entire origin
+			{`https://example\.com`, "https://example.com", true},
+			{`https://example\.com`, "https://example.com.evil.net", false},
+			{`https://example\.com`, "https://example.com:8080", false},
+			{`https://example\.com`, "https://evil.net/?https://example.com", false},
+			{`example\.com`, "https://example.com", false},
+
+			// Every alternative is matched against the entire origin
+			{`https://a\.com|https://b\.com`, "https://a.com", true},
+			{`https://a\.com|https://b\.com`, "https://b.com", true},
+			{`https://a\.com|https://b\.com`, "https://a.com.evil.net", false},
+			{`https://a\.com|https://b\.com`, "https://evil.net/?https://b.com", false},
+			{`https://a\.com|https://a\.com\.br`, "https://a.com.br", true},
+
+			// Anchored expressions keep working
+			{`^https://example\.com$`, "https://example.com", true},
+			{`^https://example\.com$`, "https://example.com.evil.net", false},
+			{`^https://([a-z0-9-]+\.)*example\.com$`, "https://app.example.com", true},
+			{`^https://([a-z0-9-]+\.)*example\.com$`, "https://evilexample.com", false},
+
+			// Flags inside the expression still apply
+			{`(?i)https://example\.com`, "https://EXAMPLE.com", true},
+
+			// The default expression allows any origin
+			{`.*`, "https://example.com", true},
+			{`.*`, "null", true},
+		}
+
+		for _, test := range tests {
+			t.Run(test.pattern+" "+test.origin, func(t *testing.T) {
+				cors := DefaultCorsConfig
+				cors.AllowOrigin = regexp.MustCompile(test.pattern)
+				handler, err := NewHandler(Config{
+					StoreComposer: composer,
+					Cors:          &cors,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				code, allowOrigin := http.StatusForbidden, ""
+				if test.allowed {
+					code, allowOrigin = http.StatusOK, test.origin
+				}
+
+				(&httpTest{
+					Method:    "OPTIONS",
+					ReqHeader: map[string]string{"Origin": test.origin},
+					Code:      code,
+					ResHeader: map[string]string{"Access-Control-Allow-Origin": allowOrigin},
+				}).Run(handler, t)
+			})
+		}
+	})
+
 	SubTest(t, "CustomConfig", func(t *testing.T, store *MockFullDataStore, composer *StoreComposer) {
 		handler, _ := NewHandler(Config{
 			StoreComposer: composer,

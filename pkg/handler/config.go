@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"regexp"
@@ -39,7 +40,8 @@ type Config struct {
 	// Cors can be used to customize the handling of Cross-Origin Resource Sharing (CORS).
 	// See the CorsConfig struct for more details.
 	// Defaults to DefaultCorsConfig, without GET or DELETE if downloads or termination are disabled.
-	Cors *CorsConfig
+	Cors            *CorsConfig
+	corsAllowOrigin *regexp.Regexp
 	// NotifyCompleteUploads indicates whether sending notifications about
 	// completed uploads using the CompleteUploads channel should be enabled.
 	NotifyCompleteUploads bool
@@ -115,9 +117,10 @@ type CorsConfig struct {
 	// CORS-related header in a response. This is useful if CORS is already handled by a proxy.
 	Disable bool
 	// AllowOrigin is a regular expression used to check if a request is allowed to participate in the
-	// CORS protocol. If the request's Origin header matches the regular expression, CORS is allowed.
-	// If not, a 403 Forbidden response is sent, rejecting the CORS request.
-	// The expression can match any part of the header, so anchor it, e.g. `^https://example\.com$`.
+	// CORS protocol. If the regular expression matches the request's entire Origin header, CORS is
+	// allowed. If not, a 403 Forbidden response is sent, rejecting the CORS request.
+	// Anchors are not necessary, so `https://example\.com` only allows this exact origin. Use an
+	// expression such as `https://([a-z0-9-]+\.)*example\.com` to also allow its subdomains.
 	AllowOrigin *regexp.Regexp
 	// AllowCredentials defines whether the `Access-Control-Allow-Credentials: true` header should be
 	// included in CORS responses. This allows clients to share credentials using the Cookie and
@@ -207,6 +210,16 @@ func (config *Config) validate() error {
 			cors.AllowMethods = strings.Replace(cors.AllowMethods, ", DELETE", "", 1)
 		}
 		config.Cors = &cors
+	}
+
+	// Require the expression to match the entire Origin header, so that `https://example\.com` does
+	// not allow https://example.com.evil.net. The result is stored separately to not modify the
+	// CorsConfig, which is owned by the caller.
+	if config.Cors.AllowOrigin != nil {
+		config.corsAllowOrigin, err = regexp.Compile("^(?:" + config.Cors.AllowOrigin.String() + ")$")
+		if err != nil {
+			return fmt.Errorf("tusd: unable to anchor Cors.AllowOrigin: %w", err)
+		}
 	}
 
 	return nil
