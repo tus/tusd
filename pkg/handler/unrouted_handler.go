@@ -215,7 +215,7 @@ func (handler *UnroutedHandler) Middleware(h http.Handler) http.Handler {
 
 		cors := handler.config.Cors
 		if origin := r.Header.Get("Origin"); !cors.Disable && origin != "" {
-			originIsAllowed := cors.AllowOrigin.MatchString(origin)
+			originIsAllowed := handler.config.corsAllowOrigin.MatchString(origin)
 			if !originIsAllowed {
 				handler.sendError(c, ErrOriginNotAllowed)
 				return
